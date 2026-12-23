@@ -35,6 +35,7 @@ export function Cover({
   className,
   initial,
   whenVisible = false,
+  priority = false,
 }: {
   id: string;
   src?: string;
@@ -42,6 +43,8 @@ export function Cover({
   className?: string;
   initial: string;
   whenVisible?: boolean;
+  /** Above-the-fold covers: load eagerly with high priority. */
+  priority?: boolean;
 }) {
   const full = src || (id ? coverUrl(id) : "");
   const [current, setCurrent] = useState(whenVisible ? "" : full);
@@ -60,7 +63,8 @@ export function Cover({
         <img
           src={current}
           alt={alt}
-          loading="lazy"
+          loading={priority ? "eager" : "lazy"}
+          fetchPriority={priority ? "high" : undefined}
           decoding="async"
           referrerPolicy="no-referrer"
           onError={() => {

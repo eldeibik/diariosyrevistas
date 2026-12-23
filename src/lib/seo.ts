@@ -2,7 +2,7 @@ import type { AhiraMag } from "@/data/ahira";
 import type { Publication } from "@/data/publications";
 import { coverUrl } from "@/lib/archive";
 
-export const SITE_ORIGIN = "https://diariosyrevistas.grok.me";
+export const SITE_ORIGIN = "https://diariosyrevistas.com.ar";
 const FALLBACK_IMAGE = `${SITE_ORIGIN}/og.png`;
 
 function clip(text: string, max = 170): string {

@@ -2,12 +2,13 @@ import { gunzipSync } from "node:zlib";
 import { getPublication } from "@/data/publications";
 import { collectionNames, noteClause, yearHit, type Issue, type IssueResult } from "@/lib/archive";
 import { SORTED_PAGE, slicePage, type FtsRow } from "@/lib/sorted-fts";
+import { diskGet, diskSet } from "@/lib/disk-cache.server";
 
 const FTS = "https://be-api.us.archive.org/fts/v1/search";
 const WINDOW = 80;
 const CONCURRENCY = 4;
-const TIMEOUT = 25000;
-const TRIES = 4;
+const TIMEOUT = 6000;
+const TRIES = 2;
 const TTL = 10 * 60 * 1000;
 const ID_TTL = 30 * 60 * 1000;
 const GRAFICO_IDS = ["20250128_20250128_1354", "1468-1947", "result_202611"];
@@ -242,17 +243,25 @@ async function advancedIds(q: string): Promise<string[] | null> {
   return [...new Set(ids)];
 }
 
+const ID_DISK_TTL = 7 * 24 * 60 * 60 * 1000;
+
 async function identifiersFor(query: string): Promise<string[] | null> {
   const saved = idCache.get(query);
   if (saved && Date.now() - saved.at < ID_TTL) return saved.ids;
+  const onDisk = await diskGet<string[]>("ids", query, ID_DISK_TTL);
+  if (onDisk?.length) {
+    idCache.set(query, { at: Date.now(), ids: onDisk });
+    return onDisk;
+  }
   let ids: string[] | null = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
     ids = await advancedIds(query);
     if (ids) break;
     await wait(700 * (attempt + 1));
   }
   if (!ids) return null;
   idCache.set(query, { at: Date.now(), ids });
+  if (ids.length) void diskSet("ids", query, ids);
   return ids;
 }
 
@@ -288,41 +297,73 @@ async function queriesFor(slug: string, clause: string): Promise<"down" | { allo
   if (!pub) return "down";
   const collections = collectionNames(pub.query);
   if (collections) return { allow: new Set(), queries: [collectionQuery(clause, collections)] };
-  const listed = await identifiersFor(pub.query);
+  const [listed, addedGrafico] = await Promise.all([
+    identifiersFor(pub.query),
+    slug === "el-grafico" ? identifiersFor("identifier:elgrafico-*") : Promise.resolve(null),
+  ]);
   if (!listed) return "down";
   let ids = listed;
   if (slug === "el-grafico") {
-    const added = await identifiersFor("identifier:elgrafico-*");
+    const added = addedGrafico;
     ids = [...new Set([...GRAFICO_IDS, ...(added ?? []), ...ids])];
   }
   if (!ids.length) return "down";
   return { allow: new Set(ids), queries: identifierQueries(clause, ids) };
 }
 
-async function ftsPage(q: string, from: number, size: number): Promise<{ total: number; hits: RawHit[] } | "rejected" | null> {
+// Circuit breaker: when the be-api full-text index times out or returns a gateway
+// error, skip it for a minute instead of making every search wait again.
+const FTS_DOWN_MS = 60_000;
+let ftsDownUntil = 0;
+
+function markFtsDown() {
+  ftsDownUntil = Date.now() + FTS_DOWN_MS;
+}
+
+function ftsIsDown(): boolean {
+  return Date.now() < ftsDownUntil;
+}
+
+async function ftsPage(
+  q: string,
+  from: number,
+  size: number,
+): Promise<{ total: number; hits: RawHit[] } | "rejected" | "down" | null> {
   const params = new URLSearchParams();
   params.set("q", q);
   params.set("size", String(size));
   params.set("from", String(from));
+  if (ftsIsDown()) return "down";
   try {
     const response = await fetch(`${FTS}?${params.toString()}`, {
       headers: { Accept: "application/json", "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" },
       signal: AbortSignal.timeout(TIMEOUT),
     });
     if (response.status === 400 || response.status === 404 || response.status === 422) return "rejected";
+    if (response.status === 502 || response.status === 503 || response.status === 504) {
+      markFtsDown();
+      return "down";
+    }
     if (!response.ok) return null;
     const payload = (await response.json()) as { hits?: { total?: number; hits?: RawHit[] } };
     return { total: payload.hits?.total ?? 0, hits: payload.hits?.hits ?? [] };
   } catch {
-    return null;
+    markFtsDown();
+    return "down";
   }
 }
 
-async function untilPage(q: string, from: number, size: number): Promise<{ total: number; hits: RawHit[] } | "rejected" | null> {
+async function untilPage(
+  q: string,
+  from: number,
+  size: number,
+): Promise<{ total: number; hits: RawHit[] } | "rejected" | null> {
   for (let attempt = 0; attempt < TRIES; attempt += 1) {
     const page = await ftsPage(q, from, size);
+    // A gateway error means the index is down: do not burn more retries.
+    if (page === "down") return null;
     if (page) return page;
-    await wait(800 * (attempt + 1));
+    await wait(600 * (attempt + 1));
   }
   return null;
 }
@@ -330,7 +371,7 @@ async function untilPage(q: string, from: number, size: number): Promise<{ total
 async function loadWindow(q: string, from: number, size: number): Promise<{ total: number; hits: RawHit[] } | "rejected"> {
   const page = await untilPage(q, from, size);
   if (page) return page;
-  if (size <= 40) throw new Error("fts");
+  if (size <= 40 || ftsIsDown()) throw new Error("fts");
   const left = await untilPage(q, from, 40);
   const right = await untilPage(q, from + 40, size - 40);
   if (!left || !right || left === "rejected" || right === "rejected") {
@@ -440,6 +481,16 @@ function mergePack(rows: FtsRow[], extra: FtsRow[]): FtsRow[] {
   return [...byNumber.values(), ...loose];
 }
 
+function rememberRows(key: string, rows: FtsRow[]) {
+  noteCache.delete(key);
+  noteCache.set(key, { at: Date.now(), rows });
+  while (noteCache.size > 150) {
+    const oldest = noteCache.keys().next().value;
+    if (!oldest) break;
+    noteCache.delete(oldest);
+  }
+}
+
 async function loadRows(slug: string, clause: string): Promise<FtsRow[]> {
   const key = `${slug}|${clause}`;
   const saved = noteCache.get(key);
@@ -447,6 +498,11 @@ async function loadRows(slug: string, clause: string): Promise<FtsRow[]> {
   const pending = inflight.get(key);
   if (pending) return pending;
   const job = (async () => {
+    const fromDisk = await diskGet<FtsRow[]>("notes", key, DISK_TTL);
+    if (fromDisk) {
+      rememberRows(key, fromDisk);
+      return fromDisk;
+    }
     let rows: FtsRow[] = [];
     let failed = false;
     try {
@@ -466,11 +522,9 @@ async function loadRows(slug: string, clause: string): Promise<FtsRow[]> {
       rows = mergePack(rows, await packRows(clause));
     }
     if (failed && !rows.length) throw new Error("down");
-    noteCache.set(key, { at: Date.now(), rows });
-    if (noteCache.size > 24) {
-      const oldest = noteCache.keys().next().value;
-      if (oldest) noteCache.delete(oldest);
-    }
+    rememberRows(key, rows);
+    // Full-text failed and nothing local answered: don't persist an empty result.
+    if (!failed || rows.length) void diskSet("notes", key, rows);
     return rows;
   })().finally(() => {
     if (inflight.get(key) === job) inflight.delete(key);
@@ -584,7 +638,7 @@ function orderRows(rows: FtsRow[], year: string, sort: string): FtsRow[] {
 }
 
 const LIVE = "https://archive.org/services/search/beta/page_production/";
-const LIVE_TIMEOUT = 20000;
+const LIVE_TIMEOUT = 8000;
 const LIVE_TTL = 24 * 60 * 60 * 1000;
 const LIVE_PAGE = 50;
 
@@ -634,13 +688,24 @@ function liveIssue(hit: LiveHit, names: Set<string>, pubName: string, pubSlug: s
   };
 }
 
+// Circuit breaker for the beta full-text backend (shared by all publications).
+const LIVE_DOWN_MS = 60_000;
+let liveDownUntil = 0;
+
 async function liveFetch(url: string): Promise<Response | null> {
+  if (Date.now() < liveDownUntil) return null;
   const headers = { Accept: "application/json", "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" };
   try {
     const response = await fetch(url, { headers, signal: AbortSignal.timeout(LIVE_TIMEOUT) });
     if (response.ok) return response;
     if (response.status !== 429 && response.status < 500) return null;
+    if (response.status === 502 || response.status === 503 || response.status === 504) {
+      liveDownUntil = Date.now() + LIVE_DOWN_MS;
+      return null;
+    }
   } catch {
+    // Timed out or network error: the backend is struggling, don't double the wait.
+    liveDownUntil = Date.now() + LIVE_DOWN_MS;
     return null;
   }
   await wait(700);
@@ -649,6 +714,16 @@ async function liveFetch(url: string): Promise<Response | null> {
     return response.ok ? response : null;
   } catch {
     return null;
+  }
+}
+
+function rememberLive(key: string, result: IssueResult) {
+  liveCache.delete(key);
+  liveCache.set(key, { at: Date.now(), result });
+  while (liveCache.size > 150) {
+    const oldest = liveCache.keys().next().value;
+    if (!oldest) break;
+    liveCache.delete(oldest);
   }
 }
 
@@ -669,6 +744,11 @@ async function liveNotes(
   const pending = liveInflight.get(key);
   if (pending) return pending;
   const job = (async (): Promise<IssueResult | null> => {
+    const fromDisk = await diskGet<IssueResult>("live", key, LIVE_TTL);
+    if (fromDisk?.ok) {
+      rememberLive(key, fromDisk);
+      return fromDisk;
+    }
     const scope = names.length === 1 ? `collection:${names[0]}` : `(${names.map((name) => `collection:${name}`).join(" OR ")})`;
     const params = new URLSearchParams({
       user_query: `${clause} ${scope}${yearQuery(year)}`,
@@ -708,16 +788,131 @@ async function liveNotes(
       pages: Math.max(1, Math.ceil(total / LIVE_PAGE)),
       items,
     };
-    liveCache.set(key, { at: Date.now(), result });
-    if (liveCache.size > 48) {
-      const oldest = liveCache.keys().next().value;
-      if (oldest) liveCache.delete(oldest);
-    }
+    rememberLive(key, result);
+    void diskSet("live", key, result);
     return result;
   })().finally(() => {
     if (liveInflight.get(key) === job) liveInflight.delete(key);
   });
   liveInflight.set(key, job);
+  return job;
+}
+
+const CATALOG_PAGE = 48;
+const CATALOG_TTL = 10 * 60 * 1000;
+const DISK_TTL = 24 * 60 * 60 * 1000;
+const catalogCache = new Map<string, { at: number; result: IssueResult }>();
+const catalogInflight = new Map<string, Promise<IssueResult | null>>();
+
+function scopeClause(pub: NonNullable<ReturnType<typeof getPublication>>): string {
+  const names = collectionNames(pub.query || "");
+  if (names?.length) {
+    const body = names.map((name) => `collection:${name}`).join(" OR ");
+    return names.length === 1 ? body : `(${body})`;
+  }
+  if (pub.collections.length) {
+    const body = pub.collections.map((name) => `collection:${name}`).join(" OR ");
+    return pub.collections.length === 1 ? body : `(${body})`;
+  }
+  const query = (pub.query || "").trim();
+  return query ? `(${query})` : "";
+}
+
+/**
+ * Fallback when Archive.org's full-text index is down: search the catalog
+ * (title / description metadata) with advancedsearch.php, scoped to this
+ * publication. Fast (<1-2 s) and never throws.
+ */
+async function catalogFallback(
+  slug: string,
+  clause: string,
+  q: string,
+  year: string,
+  page: number,
+  sort: string,
+): Promise<IssueResult | null> {
+  const pub = getPublication(slug);
+  if (!pub) return null;
+  const scope = scopeClause(pub);
+  if (!scope) return null;
+  const safePage = Math.min(200, Math.max(1, Math.floor(page || 1)));
+  const key = `${slug}|${clause}|${year}|${sort}|${safePage}`;
+  const saved = catalogCache.get(key);
+  if (saved && Date.now() - saved.at < CATALOG_TTL) return saved.result;
+  const pending = catalogInflight.get(key);
+  if (pending) return pending;
+  const job = (async (): Promise<IssueResult | null> => {
+    let query = `${clause} AND ${scope}`;
+    const yq = yearQuery(year).trim();
+    if (yq) query += ` AND ${yq}`;
+    const params = new URLSearchParams();
+    params.set("q", query);
+    for (const field of ["identifier", "title", "date", "collection"]) params.append("fl[]", field);
+    params.set("rows", String(CATALOG_PAGE));
+    params.set("page", String(safePage));
+    if (sort === "oldest") params.append("sort[]", "date asc");
+    else if (sort === "newest") params.append("sort[]", "date desc");
+    params.set("output", "json");
+    let docs: { identifier?: string; title?: string; date?: string; collection?: string[] | string }[] = [];
+    let total = 0;
+    try {
+      const response = await fetch(`https://archive.org/advancedsearch.php?${params.toString()}`, {
+        headers: { Accept: "application/json", "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!response.ok) return null;
+      const payload = (await response.json()) as {
+        response?: { numFound?: number; docs?: typeof docs };
+      };
+      docs = payload.response?.docs ?? [];
+      total = payload.response?.numFound ?? docs.length;
+    } catch {
+      return null;
+    }
+    const items: Issue[] = [];
+    const seen = new Set<string>();
+    for (const doc of docs) {
+      const identifier = textOf(doc.identifier);
+      if (!identifier || seen.has(identifier)) continue;
+      seen.add(identifier);
+      const collections = Array.isArray(doc.collection)
+        ? doc.collection
+        : typeof doc.collection === "string"
+          ? [doc.collection]
+          : [];
+      items.push({
+        id: identifier,
+        title: textOf(doc.title) || identifier,
+        date: compactDate(identifier) || isoText(textOf(doc.date)) || undefined,
+        collections,
+        pubName: pub.name,
+        pubSlug: slug,
+      });
+    }
+    const archiveLink = `https://archive.org/search?query=${encodeURIComponent(`${q.trim()} ${pub.name}`)}`;
+    const result: IssueResult = {
+      ok: true,
+      total,
+      page: safePage,
+      pages: Math.max(1, Math.ceil(total / CATALOG_PAGE)),
+      items,
+      notice:
+        "El índice de texto completo de Archive.org no está disponible por ahora. " +
+        "Mostramos coincidencias por título y ficha del catálogo de esta publicación. " +
+        `También podés buscar directo en Archive.org: ${archiveLink}`,
+    };
+    catalogCache.delete(key);
+    catalogCache.set(key, { at: Date.now(), result });
+    while (catalogCache.size > 150) {
+      const oldest = catalogCache.keys().next().value;
+      if (!oldest) break;
+      catalogCache.delete(oldest);
+    }
+    return result;
+  })().finally(() => {
+    if (catalogInflight.get(key) === job) catalogInflight.delete(key);
+  });
+  catalogInflight.set(key, job);
   return job;
 }
 
@@ -750,6 +945,8 @@ export async function searchFichaNotes(input: {
       items,
     };
   } catch {
-    return { ok: false, message: "El índice de texto no contestó. Probá de nuevo en un momento." };
+    const fallback = await catalogFallback(input.slug, clause, input.q, input.year, input.page, input.sort);
+    if (fallback) return fallback;
+    return { ok: false, message: "El índice de texto no respondió. Probá de nuevo en un momento." };
   }
 }

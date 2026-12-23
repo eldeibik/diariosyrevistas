@@ -5,6 +5,9 @@ import { AmericaLeeCard } from "@/components/americalee-card";
 import { IaiCard } from "@/components/iai-card";
 import { MapCard } from "@/components/map-card";
 import { PubCard } from "@/components/pub-card";
+
+/** Covers in the first row or two load eagerly; the rest stay lazy. */
+const ABOVE_FOLD = 6;
 import { TopBar } from "@/components/top-bar";
 import { ahiraMags } from "@/data/ahira";
 import { americaleeTitles } from "@/data/americalee";
@@ -302,15 +305,20 @@ function Home() {
         ) : null}
 
         {filtered.length > 0 && grouped
-          ? sections.map((section) => {
+          ? sections.map((section, sectionIndex) => {
               const items = filtered.filter((item) => item.section === section.id);
               if (!items.length) return null;
               return (
                 <section key={section.id} className="mt-6">
                   <h2 className="nameplate text-xl">{section.title}</h2>
                   <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-4 lg:grid-cols-6">
-                    {items.map((item) => (
-                      <PubCard key={item.slug} pub={item} compact />
+                    {items.map((item, itemIndex) => (
+                      <PubCard
+                        key={item.slug}
+                        pub={item}
+                        compact
+                        priority={sectionIndex === 0 && itemIndex < ABOVE_FOLD}
+                      />
                     ))}
                   </div>
                 </section>
@@ -324,8 +332,8 @@ function Home() {
               {filtered.length} {filtered.length === 1 ? "publicación" : "publicaciones"}
             </p>
             <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 lg:grid-cols-6">
-              {filtered.map((item) => (
-                <PubCard key={item.slug} pub={item} compact />
+              {filtered.map((item, itemIndex) => (
+                <PubCard key={item.slug} pub={item} compact priority={itemIndex < ABOVE_FOLD} />
               ))}
             </div>
           </section>

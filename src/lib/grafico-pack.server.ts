@@ -87,17 +87,18 @@ function remember(stem: string, text: string) {
   }
 }
 
-async function rawText(stem: string): Promise<string> {
+async function rawText(stem: string, timeoutMs = 20000): Promise<string> {
   const saved = textCache.get(stem);
   if (saved != null) return saved;
   const path = `${stem.split("/").map((part) => encodeURIComponent(part)).join("/")}_djvu.txt`;
   try {
     const response = await fetch(`https://archive.org/download/${ITEM}/${path}`, {
       headers: { "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" },
-      signal: AbortSignal.timeout(20000),
-    });
+      signal: AbortSignal.timeout(timeoutMs),
+      });
     const text = response.ok ? await response.text() : "";
-    remember(stem, text);
+    // Don't remember failures/timeouts as empty text.
+    if (response.ok) remember(stem, text);
     return text;
   } catch {
     return "";
@@ -160,21 +161,28 @@ export async function packRows(clause: string): Promise<FtsRow[]> {
   return indexes.map((index) => rowFrom(index, words.length));
 }
 
+// Excerpts are optional: never let slow archive.org downloads hold the results page.
+const EXCERPT_BUDGET_MS = 1500;
+const EXCERPT_TIMEOUT_MS = 1500;
+
 export async function fillPackExcerpts(items: Issue[], clause: string): Promise<Issue[]> {
   const { words, phrases } = wordsOf(clause);
   const needles = [...phrases, ...words];
   if (!needles.length) return items;
   const out = items.slice();
+  const deadline = Date.now() + EXCERPT_BUDGET_MS;
   let cursor = 0;
   const workers = Array.from({ length: Math.min(6, items.length) }, async () => {
     while (cursor < items.length) {
       const index = cursor;
       cursor += 1;
       const issue = items[index];
+      if (Date.now() > deadline) continue;
       if (!issue?.pdf?.includes(`/${ITEM}/`) || issue.excerpt) continue;
       const stem = stemFromPdf(issue.pdf);
       if (!stem) continue;
-      const excerpt = excerptOf(await rawText(stem), needles);
+      if (Date.now() > deadline) continue;
+      const excerpt = excerptOf(await rawText(stem, EXCERPT_TIMEOUT_MS), needles);
       if (excerpt) out[index] = { ...issue, excerpt };
     }
   });

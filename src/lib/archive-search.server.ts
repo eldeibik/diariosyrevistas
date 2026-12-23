@@ -1,10 +1,13 @@
 import { publications, type Publication } from "@/data/publications";
 import { noteClause, yearSpan, type Issue } from "@/lib/archive";
 import type { SourceOk, SourceResult } from "@/lib/source-search";
+import { diskGet, diskSet } from "@/lib/disk-cache.server";
 
 const FTS_URL = "https://archive.org/services/search/beta/page_production/";
 const META_URL = "https://archive.org/advancedsearch.php";
-const TIMEOUT_MS = 15_000;
+const TIMEOUT_MS = 12_000;
+const NEGATIVE_TTL = 60_000;
+const DISK_TTL = 24 * 60 * 60 * 1000;
 const CACHE_TTL = 24 * 60 * 60 * 1000;
 const HITS_PER_PAGE = 50;
 
@@ -77,9 +80,20 @@ type FtsResponse = {
 };
 
 const rawCache = new Map<string, { at: number; data: FtsResponse | null }>();
+const rawInflight = new Map<string, Promise<FtsResponse | null>>();
 
 function rawKey(q: string, year: string, page: number): string {
   return `raw|${q}|${year}|${page}`;
+}
+
+function rememberRaw(key: string, data: FtsResponse | null) {
+  rawCache.delete(key);
+  rawCache.set(key, { at: Date.now(), data });
+  while (rawCache.size > 150) {
+    const oldest = rawCache.keys().next().value;
+    if (!oldest) break;
+    rawCache.delete(oldest);
+  }
 }
 
 async function getRawFts(q: string, year: string, page: number): Promise<FtsResponse | null> {
@@ -87,32 +101,77 @@ async function getRawFts(q: string, year: string, page: number): Promise<FtsResp
   if (!clause) return { response: { body: { hits: { total: 0, hits: [] } } } };
   const key = rawKey(q, year, page);
   const hit = rawCache.get(key);
-  if (hit && Date.now() - hit.at < CACHE_TTL) return hit.data;
-  let userQuery = clause;
-  if (year) userQuery += ` year:${year}`;
-  const params = new URLSearchParams({
-    user_query: userQuery,
-    service_backend: "fts",
-    hits_per_page: String(HITS_PER_PAGE),
-    page: String(page),
+  if (hit) {
+    // Failures are only remembered for a minute, never for 24 h.
+    const ttl = hit.data ? CACHE_TTL : NEGATIVE_TTL;
+    if (Date.now() - hit.at < ttl) return hit.data;
+  }
+  const pending = rawInflight.get(key);
+  if (pending) return pending;
+  const job = (async (): Promise<FtsResponse | null> => {
+    const fromDisk = await diskGet<FtsResponse>("raw", key, DISK_TTL);
+    if (fromDisk) {
+      rememberRaw(key, fromDisk);
+      return fromDisk;
+    }
+    let userQuery = clause;
+    if (year) userQuery += ` year:${year}`;
+    const params = new URLSearchParams({
+      user_query: userQuery,
+      service_backend: "fts",
+      hits_per_page: String(HITS_PER_PAGE),
+      page: String(page),
+    });
+    const res = await fetchWithTimeout(`${FTS_URL}?${params}`);
+    let data: FtsResponse | null = null;
+    if (res?.ok) {
+      try {
+        data = (await res.json()) as FtsResponse;
+      } catch {
+        data = null;
+      }
+    }
+    rememberRaw(key, data);
+    if (data) void diskSet("raw", key, data);
+    return data;
+  })().finally(() => {
+    if (rawInflight.get(key) === job) rawInflight.delete(key);
   });
-  const res = await fetchWithTimeout(`${FTS_URL}?${params}`);
-  const data = res?.ok ? ((await res.json()) as FtsResponse) : null;
-  rawCache.set(key, { at: Date.now(), data });
-  return data;
+  rawInflight.set(key, job);
+  return job;
 }
 
-const filteredCache = new Map<string, { at: number; value: SourceOk }>();
+const filteredCache = new Map<string, { at: number; value: SourceOk; ttl: number }>();
+const META_FALLBACK_TTL = 10 * 60 * 1000;
 
 function getFiltered(key: string): SourceOk | null {
   const hit = filteredCache.get(key);
-  if (!hit || Date.now() - hit.at > CACHE_TTL) return null;
+  if (!hit || Date.now() - hit.at > hit.ttl) return null;
   return hit.value;
 }
 
-function setFiltered(key: string, value: SourceOk) {
-  filteredCache.set(key, { at: Date.now(), value });
-  if (filteredCache.size > 100) {
+async function getFilteredAny(key: string): Promise<SourceOk | null> {
+  const mem = getFiltered(key);
+  if (mem) return mem;
+  const disk = await diskGet<SourceOk>("search", key, DISK_TTL);
+  if (disk?.ok) {
+    setFiltered(key, disk);
+    return disk;
+  }
+  return null;
+}
+
+function rememberFiltered(key: string, value: SourceOk) {
+  setFiltered(key, value);
+  void diskSet("search", key, value);
+}
+
+const searchInflight = new Map<string, Promise<SourceResult>>();
+
+function setFiltered(key: string, value: SourceOk, ttl = CACHE_TTL) {
+  filteredCache.delete(key);
+  filteredCache.set(key, { at: Date.now(), value, ttl });
+  if (filteredCache.size > 150) {
     const oldest = filteredCache.keys().next().value;
     if (oldest) filteredCache.delete(oldest);
   }
@@ -282,7 +341,7 @@ async function searchMeta(
   };
 }
 
-export async function searchArchive(
+async function searchArchiveUncached(
   kind: Kind,
   input: { q: string; year?: string; until?: string; scope?: string; page?: number },
 ): Promise<SourceResult> {
@@ -291,20 +350,34 @@ export async function searchArchive(
   const scope = input.scope?.trim() || "";
   const page = Math.max(1, Math.floor(input.page || 1));
   const key = `${q}|${kind}|${scope}|${year}|${page}|fts`;
-  const cached = getFiltered(key);
+  const cached = await getFilteredAny(key);
   if (cached) return cached;
   const fts = await searchFts(q, kind, scope, year, page);
   if (fts) {
-    setFiltered(key, fts);
+    rememberFiltered(key, fts);
     return fts;
   }
   const metaKey = `${q}|${kind}|${scope}|${year}|${page}|meta`;
-  const metaCached = getFiltered(metaKey);
+  const metaCached = await getFilteredAny(metaKey);
   if (metaCached) return metaCached;
   const meta = await searchMeta(q, kind, scope, year, page);
   if (meta) {
-    setFiltered(metaKey, meta);
+    setFiltered(metaKey, meta, META_FALLBACK_TTL);
     return meta;
   }
   return { ok: false };
+}
+
+export async function searchArchive(
+  kind: Kind,
+  input: { q: string; year?: string; until?: string; scope?: string; page?: number },
+): Promise<SourceResult> {
+  const key = `${kind}|${JSON.stringify([input.q, input.year ?? "", input.until ?? "", input.scope ?? "", input.page ?? 1])}`;
+  const pending = searchInflight.get(key);
+  if (pending) return pending;
+  const job = searchArchiveUncached(kind, input).finally(() => {
+    if (searchInflight.get(key) === job) searchInflight.delete(key);
+  });
+  searchInflight.set(key, job);
+  return job;
 }

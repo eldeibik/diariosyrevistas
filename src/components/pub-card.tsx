@@ -3,7 +3,15 @@ import type { Publication } from "@/data/publications";
 import { formatCount } from "@/data/publications";
 import { Cover } from "@/components/cover";
 
-export function PubCard({ pub, compact = false }: { pub: Publication; compact?: boolean }) {
+export function PubCard({
+  pub,
+  compact = false,
+  priority = false,
+}: {
+  pub: Publication;
+  compact?: boolean;
+  priority?: boolean;
+}) {
   if (compact) {
     return (
       <Link
@@ -17,7 +25,8 @@ export function PubCard({ pub, compact = false }: { pub: Publication; compact?: 
             id={pub.cover}
             alt=""
             initial={pub.masthead}
-            whenVisible
+            whenVisible={!priority}
+            priority={priority}
             className="h-full w-full object-cover object-top"
           />
         </div>
@@ -37,6 +46,7 @@ export function PubCard({ pub, compact = false }: { pub: Publication; compact?: 
           id={pub.cover}
           alt={`Tapa de ${pub.name}`}
           initial={pub.masthead}
+          priority={priority}
           className="h-full w-full object-cover object-top"
         />
       </div>
