@@ -1,0 +1,755 @@
+import { gunzipSync } from "node:zlib";
+import { getPublication } from "@/data/publications";
+import { collectionNames, noteClause, yearHit, type Issue, type IssueResult } from "@/lib/archive";
+import { SORTED_PAGE, slicePage, type FtsRow } from "@/lib/sorted-fts";
+
+const FTS = "https://be-api.us.archive.org/fts/v1/search";
+const WINDOW = 80;
+const CONCURRENCY = 4;
+const TIMEOUT = 25000;
+const TRIES = 4;
+const TTL = 10 * 60 * 1000;
+const ID_TTL = 30 * 60 * 1000;
+const GRAFICO_IDS = ["20250128_20250128_1354", "1468-1947", "result_202611"];
+
+const MONTHS: Record<string, number> = {
+  enero: 1,
+  febrero: 2,
+  marzo: 3,
+  abril: 4,
+  mayo: 5,
+  junio: 6,
+  julio: 7,
+  agosto: 8,
+  septiembre: 9,
+  setiembre: 9,
+  octubre: 10,
+  noviembre: 11,
+  diciembre: 12,
+};
+
+type RawHit = {
+  _id?: string;
+  _score?: number;
+  highlight?: { text?: unknown };
+  fields?: Record<string, unknown>;
+};
+
+type Dated = {
+  year: number;
+  number: number;
+  date?: string;
+  title: string;
+};
+
+const idCache = new Map<string, { at: number; ids: string[] }>();
+const noteCache = new Map<string, { at: number; rows: FtsRow[] }>();
+const inflight = new Map<string, Promise<FtsRow[]>>();
+
+function textOf(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = textOf(item);
+      if (found) return found;
+    }
+  }
+  return "";
+}
+
+function wait(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function excerptOf(value: unknown): string | undefined {
+  const highlights = Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : typeof value === "string"
+      ? [value]
+      : [];
+  const flat = highlights.slice(0, 2).join(" … ").replace(/\s+/g, " ").trim();
+  if (!flat) return undefined;
+  if (flat.length <= 280) return flat;
+  let cut = flat.slice(0, 280);
+  if (cut.split("{{{").length > cut.split("}}}").length) cut += "}}}";
+  return `${cut.trim()}…`;
+}
+
+function pdfStem(value: string): string {
+  return value.replace(/\.pdf$/i, "").replace(/_text$/i, "").replace(/_hocr_searchtext.*$/i, "").trim();
+}
+
+function validIso(year: number, month: number, day: number): string {
+  if (year < 1700 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return "";
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function isoText(value: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
+  if (!match) return "";
+  return validIso(Number(match[1]), Number(match[2]), Number(match[3]));
+}
+
+function compactDate(value: string): string {
+  const match = value.match(/(1[89]\d{2}|20\d{2})(\d{2})(\d{2})/);
+  if (!match) return "";
+  return validIso(Number(match[1]), Number(match[2]), Number(match[3]));
+}
+
+function spanishDate(value: string): string {
+  const text = value
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "");
+  const match = text.match(
+    /(\d{1,2})(?:\s+de)?\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)(?:\s+de)?\s+((?:17|18|19|20)\d{2})/,
+  );
+  if (!match) return "";
+  return validIso(Number(match[3]), MONTHS[match[2]] || 0, Number(match[1]));
+}
+
+function yearIn(value: string): number {
+  const match = value.match(/(17|18|19|20)\d{2}/);
+  return match ? Number(match[0]) : 0;
+}
+
+function issueNumber(value: string): number {
+  const match = value.match(/n[°ºo.]?\s*(\d{1,5})/i);
+  return match ? Number(match[1]) : 0;
+}
+
+function stemDate(stem: string): Dated | null {
+  const bracket = /(\d{3,5})\s*\[(\d{2})-(\d{2})-(\d{2})\]/.exec(stem);
+  if (bracket) {
+    const number = Number(bracket[1]);
+    const day = Number(bracket[2]);
+    const month = Number(bracket[3]);
+    const yy = Number(bracket[4]);
+    const year = yy >= 19 ? 1900 + yy : 2000 + yy;
+    return { year, number, date: validIso(year, month, day) || String(year), title: `Nº ${number}` };
+  }
+  const yearNum = /^(\d{4})-(\d{1,5})$/.exec(stem);
+  if (yearNum) {
+    const year = Number(yearNum[1]);
+    const number = Number(yearNum[2]);
+    if (year < 1700 || year > 2100) return null;
+    return { year, number, date: String(year), title: `Nº ${number}` };
+  }
+  const numYear = /^0*(\d{1,5})\s*-\s*((?:17|18|19|20)\d{2})$/.exec(stem);
+  if (numYear) {
+    const number = Number(numYear[1]);
+    const year = Number(numYear[2]);
+    return { year, number, date: String(year), title: `Nº ${number}` };
+  }
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(stem);
+  if (iso) {
+    const date = validIso(Number(iso[1]), Number(iso[2]), Number(iso[3])) || String(Number(iso[1]));
+    const late = stem.match(/(\d{3,5})(?!.*\d)/);
+    const number = late ? Number(late[1]) : 0;
+    return { year: Number(iso[1]), number, date, title: number ? `Nº ${number}` : stem };
+  }
+  return null;
+}
+
+function looksBundled(stem: string): boolean {
+  return (
+    /^\d{4}-\d{1,5}$/.test(stem) ||
+    /^0*\d{1,5}\s*-\s*(?:17|18|19|20)\d{2}$/.test(stem) ||
+    /\d{3,5}\s*\[\d{2}-\d{2}-\d{2}\]/.test(stem)
+  );
+}
+
+function describe(
+  identifier: string,
+  stem: string,
+  fields: Record<string, unknown> | undefined,
+  bundled: boolean,
+  spanTo: number,
+): Dated {
+  const fromFile = stemDate(stem);
+  if (bundled && fromFile && (fromFile.year <= spanTo || fromFile.year < 2020)) return fromFile;
+  const metaTitle = textOf(fields?.meta_title) || textOf(fields?.title);
+  const named = `${metaTitle} ${stem} ${identifier}`;
+  const number = issueNumber(named);
+  const metaDate = isoText(textOf(fields?.meta_date) || textOf(fields?.date));
+  const metaYear = Number(textOf(fields?.meta_year) || textOf(fields?.year));
+  const usable = (year: number) => year >= 1700 && year <= 2100 && (named.includes(String(year)) || year < 2020 || year <= spanTo);
+  if (metaDate && usable(Number(metaDate.slice(0, 4)))) {
+    return { year: Number(metaDate.slice(0, 4)), number, date: metaDate, title: metaTitle || identifier };
+  }
+  const fromId = compactDate(identifier);
+  if (fromId && !GRAFICO_IDS.includes(identifier)) {
+    return { year: Number(fromId.slice(0, 4)), number, date: fromId, title: metaTitle || identifier };
+  }
+  const spoken = spanishDate(named);
+  if (spoken) return { year: Number(spoken.slice(0, 4)), number, date: spoken, title: metaTitle || identifier };
+  const namedYear = yearIn(metaTitle) || yearIn(stem);
+  if (namedYear) return { year: namedYear, number, date: String(namedYear), title: metaTitle || identifier };
+  if (usable(metaYear)) return { year: metaYear, number, date: String(metaYear), title: metaTitle || identifier };
+  return { year: 0, number, title: metaTitle || stem || identifier };
+}
+
+function stampOf(date: string | undefined, year: number): number {
+  const iso = isoText(date || "");
+  if (iso) return Number(iso.slice(0, 4)) * 10000 + Number(iso.slice(5, 7)) * 100 + Number(iso.slice(8, 10));
+  if (year >= 1700 && year <= 2100) return year * 10000 + 101;
+  return 0;
+}
+
+function pdfFile(identifier: string, stem: string): string {
+  const path = stem.split("/").map((part) => encodeURIComponent(part)).join("/");
+  return `https://archive.org/download/${encodeURIComponent(identifier)}/${path}.pdf`;
+}
+
+function rowKey(identifier: string, stem: string, bundled: boolean): string {
+  if (!bundled) return identifier;
+  let salt = 0;
+  for (let i = 0; i < identifier.length; i++) salt = (salt + identifier.charCodeAt(i) * (i + 1)) % 1000;
+  return `pdf:${salt}:${stem.replace(/\s+/g, " ").slice(0, 80)}`;
+}
+
+async function advancedIds(q: string): Promise<string[] | null> {
+  const ids: string[] = [];
+  let total = Number.POSITIVE_INFINITY;
+  for (let page = 1; ids.length < total && page <= 200; page += 1) {
+    const params = new URLSearchParams();
+    params.set("q", q);
+    params.append("fl[]", "identifier");
+    params.set("rows", "100");
+    params.set("page", String(page));
+    params.set("output", "json");
+    let response: Response;
+    try {
+      response = await fetch(`https://archive.org/advancedsearch.php?${params.toString()}`, {
+        headers: { Accept: "application/json", "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" },
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch {
+      return ids.length ? ids : null;
+    }
+    if (!response.ok) return ids.length ? ids : null;
+    const payload = (await response.json()) as { response?: { numFound?: number; docs?: { identifier?: string }[] } };
+    const docs = payload.response?.docs ?? [];
+    total = payload.response?.numFound ?? docs.length;
+    if (!docs.length) break;
+    for (const doc of docs) {
+      const id = textOf(doc.identifier);
+      if (id) ids.push(id);
+    }
+    if (docs.length < 100) break;
+  }
+  return [...new Set(ids)];
+}
+
+async function identifiersFor(query: string): Promise<string[] | null> {
+  const saved = idCache.get(query);
+  if (saved && Date.now() - saved.at < ID_TTL) return saved.ids;
+  let ids: string[] | null = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    ids = await advancedIds(query);
+    if (ids) break;
+    await wait(700 * (attempt + 1));
+  }
+  if (!ids) return null;
+  idCache.set(query, { at: Date.now(), ids });
+  return ids;
+}
+
+function identifierQueries(clause: string, ids: string[]): string[] {
+  const queries: string[] = [];
+  let bucket: string[] = [];
+  let length = 0;
+  const flush = () => {
+    if (!bucket.length) return;
+    const body = bucket.map((id) => `identifier:"${id.replace(/"/g, "")}"`).join(" OR ");
+    queries.push(bucket.length === 1 ? `${clause} AND ${body}` : `${clause} AND (${body})`);
+    bucket = [];
+    length = 0;
+  };
+  for (const id of ids) {
+    const piece = `identifier:"${id}"`.length + 4;
+    if (bucket.length && length + piece > 1100) flush();
+    bucket.push(id);
+    length += piece;
+  }
+  flush();
+  return queries;
+}
+
+function collectionQuery(clause: string, names: string[]): string {
+  const body = names.map((name) => `collection:${name}`).join(" OR ");
+  const scope = names.length === 1 ? body : `(${body})`;
+  return `!L ${scope} ${clause}`;
+}
+
+async function queriesFor(slug: string, clause: string): Promise<"down" | { allow: Set<string>; queries: string[] }> {
+  const pub = getPublication(slug);
+  if (!pub) return "down";
+  const collections = collectionNames(pub.query);
+  if (collections) return { allow: new Set(), queries: [collectionQuery(clause, collections)] };
+  const listed = await identifiersFor(pub.query);
+  if (!listed) return "down";
+  let ids = listed;
+  if (slug === "el-grafico") {
+    const added = await identifiersFor("identifier:elgrafico-*");
+    ids = [...new Set([...GRAFICO_IDS, ...(added ?? []), ...ids])];
+  }
+  if (!ids.length) return "down";
+  return { allow: new Set(ids), queries: identifierQueries(clause, ids) };
+}
+
+async function ftsPage(q: string, from: number, size: number): Promise<{ total: number; hits: RawHit[] } | "rejected" | null> {
+  const params = new URLSearchParams();
+  params.set("q", q);
+  params.set("size", String(size));
+  params.set("from", String(from));
+  try {
+    const response = await fetch(`${FTS}?${params.toString()}`, {
+      headers: { Accept: "application/json", "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" },
+      signal: AbortSignal.timeout(TIMEOUT),
+    });
+    if (response.status === 400 || response.status === 404 || response.status === 422) return "rejected";
+    if (!response.ok) return null;
+    const payload = (await response.json()) as { hits?: { total?: number; hits?: RawHit[] } };
+    return { total: payload.hits?.total ?? 0, hits: payload.hits?.hits ?? [] };
+  } catch {
+    return null;
+  }
+}
+
+async function untilPage(q: string, from: number, size: number): Promise<{ total: number; hits: RawHit[] } | "rejected" | null> {
+  for (let attempt = 0; attempt < TRIES; attempt += 1) {
+    const page = await ftsPage(q, from, size);
+    if (page) return page;
+    await wait(800 * (attempt + 1));
+  }
+  return null;
+}
+
+async function loadWindow(q: string, from: number, size: number): Promise<{ total: number; hits: RawHit[] } | "rejected"> {
+  const page = await untilPage(q, from, size);
+  if (page) return page;
+  if (size <= 40) throw new Error("fts");
+  const left = await untilPage(q, from, 40);
+  const right = await untilPage(q, from + 40, size - 40);
+  if (!left || !right || left === "rejected" || right === "rejected") {
+    if (left === "rejected" || right === "rejected") return "rejected";
+    throw new Error("fts");
+  }
+  return { total: left.total || right.total, hits: [...left.hits, ...right.hits] };
+}
+
+async function fetchQuery(q: string): Promise<{ total: number; hits: RawHit[] } | "rejected"> {
+  const first = await loadWindow(q, 0, WINDOW);
+  if (first === "rejected") return first;
+  const offsets: number[] = [];
+  for (let from = WINDOW; from < first.total; from += WINDOW) offsets.push(from);
+  const hits = [...first.hits];
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(CONCURRENCY, offsets.length) }, async () => {
+    while (cursor < offsets.length) {
+      const from = offsets[cursor];
+      cursor += 1;
+      const batch = await loadWindow(q, from, WINDOW);
+      if (batch === "rejected") throw new Error("rejected");
+      hits.push(...batch.hits);
+    }
+  });
+  if (offsets.length) await Promise.all(workers);
+  return { total: first.total, hits };
+}
+
+function rowsFrom(hits: RawHit[], allow: Set<string>, pubName: string, pubSlug: string, spanTo: number): FtsRow[] {
+  const grouped = new Map<string, { identifier: string; stem: string; score: number; hit: RawHit }>();
+  for (const hit of hits) {
+    const fields = hit.fields;
+    const identifier = textOf(fields?.identifier) || String(hit._id || "").split("|")[0];
+    if (!identifier) continue;
+    if (allow.size && !allow.has(identifier)) continue;
+    const stem = pdfStem(textOf(fields?.file_basename)) || identifier;
+    const key = `${identifier}/${stem}`;
+    const score = typeof hit._score === "number" ? hit._score : 0;
+    const current = grouped.get(key);
+    if (current && current.score >= score) continue;
+    grouped.set(key, { identifier, stem, score, hit });
+  }
+  const stems = new Map<string, number>();
+  for (const row of grouped.values()) stems.set(row.identifier, (stems.get(row.identifier) || 0) + 1);
+  const rows: FtsRow[] = [];
+  for (const row of grouped.values()) {
+    const bundled = stems.get(row.identifier)! > 1 || GRAFICO_IDS.includes(row.identifier) || looksBundled(row.stem);
+    const dated = describe(row.identifier, row.stem, row.hit.fields, bundled, spanTo);
+    const id = rowKey(row.identifier, row.stem, bundled);
+    const issue: Issue = {
+      id,
+      title: dated.title,
+      date: dated.date,
+      collections: [],
+      excerpt: excerptOf(row.hit.highlight?.text),
+      page: bundled ? undefined : pageNumber(row.hit.fields?.page_num),
+      pdf: bundled ? pdfFile(row.identifier, row.stem) : undefined,
+      pubSlug,
+      pubName,
+    };
+    rows.push({ id, score: row.score, stamp: stampOf(dated.date, dated.year), issue });
+  }
+  return rows;
+}
+
+function pageNumber(value: unknown): number | undefined {
+  const found: number[] = [];
+  const walk = (current: unknown) => {
+    if (typeof current === "number" && Number.isFinite(current)) found.push(current);
+    else if (Array.isArray(current)) current.forEach(walk);
+  };
+  walk(value);
+  const page = found.find((item) => item >= 0);
+  return page == null ? undefined : Math.floor(page);
+}
+
+function numberOf(row: FtsRow): number {
+  const match = /Nº\s+(\d+)/.exec(row.issue.title);
+  return match ? Number(match[1]) : 0;
+}
+
+function mergePack(rows: FtsRow[], extra: FtsRow[]): FtsRow[] {
+  const byNumber = new Map<number, FtsRow>();
+  const loose: FtsRow[] = [];
+  for (const row of rows) {
+    const number = numberOf(row);
+    if (number) byNumber.set(number, row);
+    else loose.push(row);
+  }
+  for (const row of extra) {
+    const number = numberOf(row);
+    const prev = number ? byNumber.get(number) : undefined;
+    if (!prev) {
+      if (number) byNumber.set(number, row);
+      else loose.push(row);
+      continue;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(prev.issue.date || "")) {
+      byNumber.set(number, {
+        ...row,
+        score: Math.max(row.score, prev.score),
+        issue: { ...row.issue, excerpt: row.issue.excerpt || prev.issue.excerpt },
+      });
+    }
+  }
+  return [...byNumber.values(), ...loose];
+}
+
+async function loadRows(slug: string, clause: string): Promise<FtsRow[]> {
+  const key = `${slug}|${clause}`;
+  const saved = noteCache.get(key);
+  if (saved && Date.now() - saved.at < TTL) return saved.rows;
+  const pending = inflight.get(key);
+  if (pending) return pending;
+  const job = (async () => {
+    let rows: FtsRow[] = [];
+    let failed = false;
+    try {
+      const planned = await queriesFor(slug, clause);
+      if (planned === "down") throw new Error("down");
+      const pub = getPublication(slug);
+      const batches = await Promise.all(planned.queries.map((query) => fetchQuery(query)));
+      if (batches.some((batch) => batch === "rejected")) throw new Error("down");
+      const hits = batches.flatMap((batch) => (batch === "rejected" ? [] : batch.hits));
+      rows = rowsFrom(hits, planned.allow, pub?.name || "", slug, pub?.to || 2100);
+    } catch (error) {
+      if (slug !== "el-grafico") throw error;
+      failed = true;
+    }
+    if (slug === "el-grafico") {
+      const { packRows } = await import("./grafico-pack.server");
+      rows = mergePack(rows, await packRows(clause));
+    }
+    if (failed && !rows.length) throw new Error("down");
+    noteCache.set(key, { at: Date.now(), rows });
+    if (noteCache.size > 24) {
+      const oldest = noteCache.keys().next().value;
+      if (oldest) noteCache.delete(oldest);
+    }
+    return rows;
+  })().finally(() => {
+    if (inflight.get(key) === job) inflight.delete(key);
+  });
+  inflight.set(key, job);
+  return job;
+}
+
+function issueNumberOf(issue: Issue): number {
+  return issueNumber(`${issue.title} ${issue.id}`);
+}
+
+function bundledPdf(pdf?: string): { id: string; stem: string } | null {
+  const match = /^https:\/\/archive\.org\/download\/([^/?#]+)\/([^?#]+)\.pdf$/i.exec(pdf || "");
+  if (!match) return null;
+  try {
+    return { id: decodeURIComponent(match[1]), stem: decodeURIComponent(match[2]) };
+  } catch {
+    return null;
+  }
+}
+
+function pickPrinted(text: string, year: number): string {
+  const norm = text.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "");
+  const re =
+    /(\d{1,2})\s+(?:de\s+)?(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)(?:\s+de)?\s+((?:17|18|19|20)\d{2})/g;
+  const counts = new Map<string, number>();
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(norm))) {
+    const day = Number(match[1]);
+    const month = MONTHS[match[2]] || 0;
+    const found = Number(match[3]);
+    if (!month || day < 1 || day > 31) continue;
+    if (year && Math.abs(found - year) > 1) continue;
+    const iso = validIso(found, month, day);
+    if (!iso) continue;
+    counts.set(iso, (counts.get(iso) || 0) + 1);
+  }
+  let best = "";
+  let score = -1;
+  for (const [iso, count] of counts) {
+    const rank = count + (year && iso.startsWith(String(year)) ? 1000 : 0);
+    if (rank > score) {
+      score = rank;
+      best = iso;
+    }
+  }
+  return best;
+}
+
+const printedCache = new Map<string, string>();
+
+async function printedDate(id: string, stem: string, year: number): Promise<string> {
+  const key = `${id}/${stem}`;
+  const saved = printedCache.get(key);
+  if (saved != null) return saved;
+  try {
+    const response = await fetch(
+      `https://archive.org/download/${encodeURIComponent(id)}/${encodeURIComponent(stem)}_hocr_searchtext.txt.gz`,
+      {
+        headers: { "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" },
+        signal: AbortSignal.timeout(12000),
+      },
+    );
+    if (!response.ok) return "";
+    const text = gunzipSync(Buffer.from(await response.arrayBuffer())).toString("utf8");
+    const iso = pickPrinted(text, year);
+    printedCache.set(key, iso);
+    return iso;
+  } catch {
+    return "";
+  }
+}
+
+export async function withPrintedDates(items: Issue[]): Promise<Issue[]> {
+  let cursor = 0;
+  const out = items.slice();
+  const workers = Array.from({ length: Math.min(6, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      const issue = items[index];
+      if (!issue?.date || !/^\d{4}$/.test(issue.date) || !issue.pdf) continue;
+      const file = bundledPdf(issue.pdf);
+      if (!file) continue;
+      const iso = await printedDate(file.id, file.stem, Number(issue.date));
+      if (iso) out[index] = { ...issue, date: iso };
+    }
+  });
+  if (items.length) await Promise.all(workers);
+  return out;
+}
+
+function orderRows(rows: FtsRow[], year: string, sort: string): FtsRow[] {
+  const filtered = year ? rows.filter((row) => yearHit(row.issue.date, year)) : rows.slice();
+  if (sort === "oldest" || sort === "newest") {
+    const sign = sort === "oldest" ? 1 : -1;
+    filtered.sort((a, b) => {
+      if (!a.stamp && b.stamp) return 1;
+      if (a.stamp && !b.stamp) return -1;
+      if (a.stamp !== b.stamp) return a.stamp < b.stamp ? -sign : sign;
+      const an = issueNumberOf(a.issue);
+      const bn = issueNumberOf(b.issue);
+      if (an !== bn) return an < bn ? -sign : sign;
+      return b.score - a.score;
+    });
+    return filtered;
+  }
+  filtered.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  return filtered;
+}
+
+const LIVE = "https://archive.org/services/search/beta/page_production/";
+const LIVE_TIMEOUT = 20000;
+const LIVE_TTL = 24 * 60 * 60 * 1000;
+const LIVE_PAGE = 50;
+
+type LiveHit = {
+  fields?: {
+    identifier?: string;
+    title?: string;
+    collection?: string[] | string;
+    page_num?: number;
+    date?: string;
+  };
+  highlight?: { text?: unknown };
+  _score?: number;
+};
+
+const liveCache = new Map<string, { at: number; result: IssueResult }>();
+const liveInflight = new Map<string, Promise<IssueResult | null>>();
+
+function yearQuery(year: string): string {
+  if (/^(?:17|18|19|20)\d{2}$/.test(year)) return ` year:${year}`;
+  const range = /^\[((?:17|18|19|20)\d{2}) TO ((?:17|18|19|20)\d{2})\]$/.exec(year);
+  if (!range) return "";
+  return ` year:[${range[1]} TO ${range[2]}]`;
+}
+
+function liveIssue(hit: LiveHit, names: Set<string>, pubName: string, pubSlug: string): Issue | null {
+  const fields = hit.fields;
+  const identifier = textOf(fields?.identifier);
+  if (!identifier) return null;
+  const collections = Array.isArray(fields?.collection)
+    ? fields.collection.filter((item): item is string => typeof item === "string")
+    : typeof fields?.collection === "string"
+      ? [fields.collection]
+      : [];
+  if (names.size && !collections.some((name) => names.has(name))) return null;
+  const date = compactDate(identifier) || isoText(textOf(fields?.date)) || undefined;
+  const page = typeof fields?.page_num === "number" && Number.isFinite(fields.page_num) ? Math.floor(fields.page_num) : undefined;
+  return {
+    id: identifier,
+    title: textOf(fields?.title) || identifier,
+    date,
+    collections,
+    excerpt: excerptOf(hit.highlight?.text),
+    page,
+    pubName,
+    pubSlug,
+  };
+}
+
+async function liveFetch(url: string): Promise<Response | null> {
+  const headers = { Accept: "application/json", "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" };
+  try {
+    const response = await fetch(url, { headers, signal: AbortSignal.timeout(LIVE_TIMEOUT) });
+    if (response.ok) return response;
+    if (response.status !== 429 && response.status < 500) return null;
+  } catch {
+    return null;
+  }
+  await wait(700);
+  try {
+    const response = await fetch(url, { headers, signal: AbortSignal.timeout(LIVE_TIMEOUT) });
+    return response.ok ? response : null;
+  } catch {
+    return null;
+  }
+}
+
+async function liveNotes(
+  slug: string,
+  clause: string,
+  year: string,
+  page: number,
+  sort: string,
+): Promise<IssueResult | null> {
+  const pub = getPublication(slug);
+  const names = collectionNames(pub?.query || "") || (pub?.collections.length ? pub.collections : null);
+  if (!pub || !names?.length) return null;
+  const safePage = Math.min(200, Math.max(1, Math.floor(page || 1)));
+  const key = `${slug}|${clause}|${year}|${sort}|${safePage}`;
+  const saved = liveCache.get(key);
+  if (saved && Date.now() - saved.at < LIVE_TTL) return saved.result;
+  const pending = liveInflight.get(key);
+  if (pending) return pending;
+  const job = (async (): Promise<IssueResult | null> => {
+    const scope = names.length === 1 ? `collection:${names[0]}` : `(${names.map((name) => `collection:${name}`).join(" OR ")})`;
+    const params = new URLSearchParams({
+      user_query: `${clause} ${scope}${yearQuery(year)}`,
+      service_backend: "fts",
+      hits_per_page: String(LIVE_PAGE),
+      page: String(safePage),
+    });
+    const response = await liveFetch(`${LIVE}?${params.toString()}`);
+    if (!response) return null;
+    const payload = (await response.json()) as {
+      response?: { body?: { hits?: { total?: number; hits?: LiveHit[] } } };
+    };
+    const body = payload.response?.body?.hits;
+    const allowed = new Set(names);
+    const seen = new Set<string>();
+    const items: Issue[] = [];
+    for (const hit of body?.hits ?? []) {
+      const issue = liveIssue(hit, allowed, pub.name, slug);
+      if (!issue || seen.has(issue.id)) continue;
+      seen.add(issue.id);
+      items.push(issue);
+    }
+    if (sort === "oldest" || sort === "newest") {
+      const sign = sort === "oldest" ? 1 : -1;
+      items.sort((a, b) => {
+        const left = stampOf(a.date, yearIn(a.date || ""));
+        const right = stampOf(b.date, yearIn(b.date || ""));
+        if (left === right) return 0;
+        return left < right ? -sign : sign;
+      });
+    }
+    const total = body?.total ?? items.length;
+    const result: IssueResult = {
+      ok: true,
+      total,
+      page: safePage,
+      pages: Math.max(1, Math.ceil(total / LIVE_PAGE)),
+      items,
+    };
+    liveCache.set(key, { at: Date.now(), result });
+    if (liveCache.size > 48) {
+      const oldest = liveCache.keys().next().value;
+      if (oldest) liveCache.delete(oldest);
+    }
+    return result;
+  })().finally(() => {
+    if (liveInflight.get(key) === job) liveInflight.delete(key);
+  });
+  liveInflight.set(key, job);
+  return job;
+}
+
+export async function searchFichaNotes(input: {
+  slug: string;
+  q: string;
+  year: string;
+  page: number;
+  sort: string;
+}): Promise<IssueResult> {
+  const clause = noteClause(input.q);
+  if (!clause) return { ok: false, message: "Escribí una palabra de al menos dos letras." };
+  if (!getPublication(input.slug)) return { ok: false, message: "Esa publicación no está en el mostrador." };
+  const live = await liveNotes(input.slug, clause, input.year, input.page, input.sort);
+  if (live) return live;
+  try {
+    const rows = await loadRows(input.slug, clause);
+    const ordered = orderRows(rows, input.year, input.sort);
+    const slice = slicePage(ordered, input.page, SORTED_PAGE);
+    let items = await withPrintedDates(slice.items.map((row) => row.issue));
+    if (input.slug === "el-grafico") {
+      const { fillPackExcerpts } = await import("./grafico-pack.server");
+      items = await fillPackExcerpts(items, clause);
+    }
+    return {
+      ok: true,
+      total: ordered.length,
+      page: slice.page,
+      pages: slice.pages,
+      items,
+    };
+  } catch {
+    return { ok: false, message: "El índice de texto no contestó. Probá de nuevo en un momento." };
+  }
+}

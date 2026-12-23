@@ -1,0 +1,36 @@
+{
+  "url": "http://127.0.0.1:8080/",
+  "viewports": {
+    "desktop": {
+      "width": 1280,
+      "height": 800,
+      "status": 200,
+      "title": "Diarios y revistas",
+      "hasCanvas": false,
+      "bodyTextLen": 7138,
+      "bodyTextHash": "4672a03f3fe0e1f73516b2b6af38646b0f6f932b10527a4b706652ac622d0ecb",
+      "bodyTextPrefix": "Diarios y revistas Ahira IAI Mapa Guardados Archive.org HEMEROTE",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-preview.png"
+    },
+    "mobile": {
+      "width": 390,
+      "height": 844,
+      "status": 200,
+      "title": "Diarios y revistas",
+      "hasCanvas": false,
+      "bodyTextLen": 6755,
+      "bodyTextHash": "170128d84c59f7be774b838516cdb5717df1e9289d85ba3fbe7442821693f52d",
+      "bodyTextPrefix": "Diarios y revistas Ahira IAI Mapa Guardados HEMEROTECA ARGENTINA",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-preview-mobile.png"
+    }
+  },
+  "brandWarnings": [],
+  "authWarnings": [],
+  "verdictFile": "/workspace/screenshots/app-builder-preview.json"
+}

@@ -1,0 +1,1 @@
+export{t as notFoundComponent}from"./p._slug-CH1uxXMx.js";

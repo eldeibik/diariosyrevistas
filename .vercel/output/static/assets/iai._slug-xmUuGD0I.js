@@ -1,0 +1,1 @@
+import{s as e,t}from"./link-CbLTYCOY.js";var n=e();function r(){return(0,n.jsxs)(`main`,{className:`mx-auto flex min-h-screen max-w-xl flex-col justify-center gap-4 px-6`,children:[(0,n.jsx)(`h1`,{className:`nameplate text-4xl`,children:`Esa revista no está`}),(0,n.jsx)(t,{to:`/iai`,className:`text-sm underline`,children:`Volver al IAI`})]})}export{r as t};

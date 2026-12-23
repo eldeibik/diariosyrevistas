@@ -1,0 +1,1 @@
+export{t as notFoundComponent}from"./ahira._slug-BboJ29Bz.js";

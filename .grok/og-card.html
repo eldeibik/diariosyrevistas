@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<style>
+@font-face {
+  font-family: "Fraunces";
+  src: url("file:///workspace/.grok/fonts/Fraunces-Italic.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: italic;
+}
+@font-face {
+  font-family: "Outfit";
+  src: url("file:///workspace/.grok/fonts/Outfit.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1200px; height: 630px; overflow: hidden; background: #f3ecdf; }
+body { position: relative; color: #1c1612; }
+.covers {
+  position: absolute;
+  top: 28px;
+  right: 28px;
+  bottom: 28px;
+  display: flex;
+  gap: 12px;
+}
+.covers img {
+  width: 168px;
+  height: 100%;
+  object-fit: cover;
+  object-position: top center;
+  border: 1px solid #1c1612;
+  background: #fffaf3;
+}
+.covers img.boca { object-position: center 22%; }
+.lock {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 520px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 0 0 0 48px;
+  background: linear-gradient(90deg, #f3ecdf 0 430px, rgba(243,236,223,0) 520px);
+}
+.kicker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: Outfit, sans-serif;
+  font-weight: 560;
+  font-size: 14px;
+  letter-spacing: 0.26em;
+  text-transform: uppercase;
+  color: #9d2c2c;
+}
+.dot { width: 9px; height: 9px; background: #9d2c2c; flex: none; }
+h1 {
+  margin-top: 12px;
+  font-family: Fraunces, serif;
+  font-style: italic;
+  font-weight: 640;
+  font-size: 64px;
+  line-height: 0.88;
+  letter-spacing: -0.04em;
+  font-variation-settings: "opsz" 144, "SOFT" 20, "WONK" 1, "wght" 640;
+}
+.sub {
+  margin-top: 14px;
+  font-family: Outfit, sans-serif;
+  font-weight: 450;
+  font-size: 22px;
+  color: #6f655b;
+}
+</style>
+</head>
+<body>
+  <div class="covers">
+    <img src="file:///workspace/.grok/covers/lg/cronica.jpg" alt="">
+    <img src="file:///workspace/.grok/covers/lg/pagina12.jpg" alt="">
+    <img src="file:///workspace/.grok/covers/lg/gente.jpg" alt="">
+    <img class="boca" src="file:///workspace/.grok/covers/lg/boca-player.jpg" alt="">
+  </div>
+  <div class="lock">
+    <p class="kicker"><span class="dot"></span>Hemeroteca argentina</p>
+    <h1>Diarios y revistas</h1>
+    <p class="sub">El archivo</p>
+  </div>
+</body>
+</html>
