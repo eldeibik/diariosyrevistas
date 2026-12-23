@@ -120,8 +120,45 @@ function bundledFile(pdf: string): { id: string; stem: string } | null {
   } catch {
     return null;
   }
-  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,160}$/.test(id) || !stem || stem.length > 180 || /[\\/\0]/.test(stem) || stem.includes("..")) return null;
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,160}$/.test(id) || !stem || stem.length > 180) return null;
+  // Los PDF de paquetes (p. ej. result_202611 de El Gráfico) viven en subcarpetas: se permite "/",
+  // pero no "\\", "\0", "..", "/" al inicio o al final, ni segmentos vacíos "//".
+  if (/[\\\0]/.test(stem) || stem.includes("..") || stem.startsWith("/") || stem.endsWith("/") || stem.includes("//")) return null;
   return { id, stem };
+}
+
+const locationCache = new Map<string, { at: number; value: { server: string; dir: string } }>();
+const LOCATION_TTL = 60 * 60 * 1000;
+
+// server/dir de un ítem de Archive.org, cacheados 1 hora: el metadata completo de paquetes
+// grandes (result_202611) pesa ~1,6 MB y no hace falta bajarlo en cada clic.
+async function itemLocation(id: string): Promise<{ server: string; dir: string } | null> {
+  const hit = locationCache.get(id);
+  if (hit && Date.now() - hit.at < LOCATION_TTL) return hit.value;
+  const headers = { Accept: "application/json", "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" };
+  const readField = async (field: "server" | "d1" | "dir"): Promise<string> => {
+    try {
+      const response = await fetch(`https://archive.org/metadata/${encodeURIComponent(id)}/${field}`, {
+        headers,
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!response.ok) return "";
+      const payload = (await response.json()) as { result?: unknown };
+      return typeof payload.result === "string" ? payload.result : "";
+    } catch {
+      return "";
+    }
+  };
+  const [d1, server0, dir] = await Promise.all([readField("d1"), readField("server"), readField("dir")]);
+  const server = d1 || server0;
+  if (!/^[a-z0-9.-]+\.archive\.org$/i.test(server) || !dir.startsWith("/")) return null;
+  const value = { server, dir };
+  locationCache.set(id, { at: Date.now(), value });
+  if (locationCache.size > 200) {
+    const oldest = locationCache.keys().next().value;
+    if (oldest) locationCache.delete(oldest);
+  }
+  return value;
 }
 
 async function findFileSpot(id: string, stem: string, query: string, excerpt: string): Promise<WordSpot> {
@@ -135,18 +172,12 @@ async function findFileSpot(id: string, stem: string, query: string, excerpt: st
   const needles = parts.length ? parts : wanted;
   if (!needles.length) return { ok: false };
   try {
-    const metaResponse = await fetch(`https://archive.org/metadata/${encodeURIComponent(id)}`, {
-      headers: { Accept: "application/json", "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" },
-      signal: AbortSignal.timeout(12000),
-    });
-    if (!metaResponse.ok) return { ok: false };
-    const meta = (await metaResponse.json()) as { server?: string; d1?: string; dir?: string };
-    const server = meta.d1 || meta.server || "";
-    const dir = meta.dir || "";
-    if (!/^[a-z0-9.-]+\.archive\.org$/i.test(server) || !dir.startsWith("/")) return { ok: false };
+    const location = await itemLocation(id);
+    if (!location) return { ok: false };
+    const { server, dir } = location;
 
     const hocrResponse = await fetch(
-      `https://archive.org/download/${encodeURIComponent(id)}/${encodeURIComponent(stem)}_hocr.html`,
+      `https://archive.org/download/${encodeURIComponent(id)}/${encPath(stem)}_hocr.html`,
       {
         headers: { "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" },
         signal: AbortSignal.timeout(25000),
@@ -191,10 +222,11 @@ async function findFileSpot(id: string, stem: string, query: string, excerpt: st
     });
     const best = foundPages.sort((a, b) => b.score - a.score)[0];
     if (!best) return { ok: false };
-    const file = encodeURIComponent(stem);
+    // Dentro del _jp2.zip las páginas usan solo el nombre del archivo, sin las subcarpetas.
+    const leaf = encodeURIComponent(stem.split("/").pop() || stem);
     const prefix =
       `https://${server}/BookReader/BookReaderImages.php` +
-      `?zip=${dir}/${file}_jp2.zip&file=${file}_jp2/${file}_`;
+      `?zip=${encPath(`${dir}/${stem}_jp2.zip`)}&file=${leaf}_jp2/${leaf}_`;
     const suffix = `.jp2&id=${encodeURIComponent(id)}&scale=1&rotate=0`;
     const image = `${prefix}${String(best.page).padStart(4, "0")}${suffix}`;
     return {

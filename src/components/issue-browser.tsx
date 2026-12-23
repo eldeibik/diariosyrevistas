@@ -83,7 +83,11 @@ export function IssueBrowser({
           <p className="mt-2 text-sm text-muted">{result.message}</p>
         </div>
       )}
-      {result.ok && result.notice ? <p className="mt-2 max-w-xl text-sm text-muted">{result.notice}</p> : null}
+      {result.ok && result.notice ? (
+        <p className="mt-2 max-w-xl text-sm text-muted">
+          <NoticeText text={result.notice} />
+        </p>
+      ) : null}
 
       {!result.ok ? (
         extra.length ? (
@@ -298,5 +302,22 @@ function IssueTile({
         <span className="mt-1 line-clamp-2 text-xs text-muted">{issue.title}</span>
       ) : null}
     </a>
+  );
+}
+
+function NoticeText({ text }: { text: string }) {
+  const parts = text.split(/(https?:\/\/[^\s]+)/g);
+  return (
+    <>
+      {parts.map((part, index) =>
+        /^https?:\/\//.test(part) ? (
+          <a key={index} href={part} target="_blank" rel="noopener noreferrer" className="underline">
+            {part}
+          </a>
+        ) : (
+          <span key={index}>{part}</span>
+        ),
+      )}
+    </>
   );
 }
