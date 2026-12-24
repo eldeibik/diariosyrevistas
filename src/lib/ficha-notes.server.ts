@@ -7,8 +7,9 @@ import { diskGet, diskSet } from "@/lib/disk-cache.server";
 const FTS = "https://be-api.us.archive.org/fts/v1/search";
 const WINDOW = 80;
 const CONCURRENCY = 4;
-const TIMEOUT = 6000;
-const TRIES = 2;
+// Página/12-sized collections can take 10-20 s to answer a two-word query.
+const TIMEOUT = 25000;
+const TRIES = 4;
 const TTL = 10 * 60 * 1000;
 const ID_TTL = 30 * 60 * 1000;
 const GRAFICO_IDS = ["20250128_20250128_1354", "1468-1947", "result_202611"];
@@ -369,10 +370,11 @@ async function untilPage(
 ): Promise<{ total: number; hits: RawHit[] } | "rejected" | null> {
   for (let attempt = 0; attempt < TRIES; attempt += 1) {
     const page = await ftsPage(q, from, size);
-    // A gateway error means the index is down: do not burn more retries.
-    if (page === "down") return null;
-    if (page) return page;
-    await wait(600 * (attempt + 1));
+    if (page === "rejected") return page;
+    // Gateway errors from be-api are often intermittent: retry a few times.
+    if (page && page !== "down") return page;
+    if (page === "down" && ftsIsDown()) return null;
+    await wait(500 * (attempt + 1));
   }
   return null;
 }
@@ -651,6 +653,7 @@ const LIVE_TIMEOUT = 14000;
 const LIVE_TRIES = 3;
 const LIVE_TTL = 24 * 60 * 60 * 1000;
 const LIVE_PAGE = 50;
+const LIVE_SMALL_PAGE = 10;
 
 type LiveHit = {
   fields?: {
@@ -784,12 +787,12 @@ async function liveNotes(
     }
     // Same request the Archive.org collection page makes for its "Texto"
     // (sin=TXT) search: scoped with page_type/page_target, not collection:.
-    const urlFor = (name: string) => {
+    const urlFor = (name: string, perPage = LIVE_PAGE, pageNo = safePage) => {
       const params = new URLSearchParams({
         user_query: `${clause}${yearQuery(year)}`,
         service_backend: "fts",
-        hits_per_page: String(LIVE_PAGE),
-        page: String(safePage),
+        hits_per_page: String(perPage),
+        page: String(pageNo),
         page_type: "collection_details",
         page_target: name,
       });
@@ -797,8 +800,15 @@ async function liveNotes(
     };
     type LiveBody = { total?: number; hits?: LiveHit[] };
     const bodies: (LiveBody | undefined)[] = [];
+    let perPage = LIVE_PAGE;
     for (const name of names) {
-      const response = await liveFetch(urlFor(name));
+      let response = await liveFetch(urlFor(name));
+      if (!response && safePage === 1 && names.length === 1) {
+        // Archive.org's FTS backend fails some queries when asked for 50 hits
+        // (HTTP 400 wrapping a backend 502) but answers the same query with 10.
+        response = await liveFetch(urlFor(name, LIVE_SMALL_PAGE, 1));
+        if (response) perPage = LIVE_SMALL_PAGE;
+      }
       if (!response) return null;
       let payload: { response?: { body?: { hits?: LiveBody }; error?: unknown } };
       try {
@@ -839,6 +849,9 @@ async function liveNotes(
       pages: Math.max(1, Math.ceil(total / LIVE_PAGE)),
       items,
     };
+    // Partial first page (10 hits): return it but do not cache it for a day,
+    // so a later request can still get the full result.
+    if (perPage !== LIVE_PAGE) return result;
     rememberLive(key, result);
     void diskSet("live", key, result);
     return result;
@@ -988,7 +1001,13 @@ export async function searchFichaNotes(input: {
   if (!clause) return { ok: false, message: "Escribí una palabra de al menos dos letras." };
   if (!getPublication(input.slug)) return { ok: false, message: "Esa publicación no está en el mostrador." };
   const live = await liveNotes(input.slug, clause, input.year, input.page, input.sort);
-  if (live) return live;
+  // A partial first page (only 10 hits because Archive.org refused 50) is kept
+  // aside: first try the be-api fallback, which can return the full page.
+  const partial =
+    live && live.ok && Math.max(1, Math.floor(input.page || 1)) === 1 && live.items.length <= LIVE_SMALL_PAGE && live.total > live.items.length
+      ? live
+      : null;
+  if (live && !partial) return live;
   try {
     const rows = await loadRows(input.slug, clause);
     const ordered = orderRows(rows, input.year, input.sort);
@@ -1006,6 +1025,7 @@ export async function searchFichaNotes(input: {
       items,
     };
   } catch {
+    if (partial) return partial;
     const fallback = await catalogFallback(input.slug, clause, input.q, input.year, input.page, input.sort);
     if (fallback) return fallback;
     return { ok: false, message: "El índice de texto no respondió. Probá de nuevo en un momento." };
