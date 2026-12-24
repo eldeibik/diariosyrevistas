@@ -9,8 +9,9 @@
  * - Allowlist: /, /p/*, /ahira*, /americalee*, /iai*, /mapa, /buscar (GET only).
  *   Never cached: /guardados, /api/*, /_serverFn/*, static assets.
  * - Only status 200 text/html, no Set-Cookie, no Content-Encoding.
- * - Pages that say Archive.org did not answer ("No respondió") are not cached,
- *   so a retry really retries.
+ * - Pages that say Archive.org did not answer ("No respondió") or that its
+ *   full-text index was unavailable ("no está disponible por ahora") are not
+ *   cached, so a retry really retries.
  * - 5 min TTL, at most 100 entries and ~40 MB, oldest evicted first.
  * - Concurrent requests for the same uncached URL share one render.
  * - Adds "X-Page-Cache: HIT | MISS | COALESCED".
@@ -22,6 +23,7 @@ interface CacheEvent {
 }
 
 const TTL_MS = 5 * 60 * 1000;
+const DEGRADED = ["No respondió", "no está disponible por ahora", "El índice de texto no respondió"];
 const MAX_ENTRIES = 100;
 const MAX_BYTES = 40 * 1024 * 1024;
 
@@ -139,7 +141,11 @@ async function render(key: string, next: () => unknown | Promise<unknown>): Prom
     const body = new Uint8Array(await result.arrayBuffer());
     const headers = new Headers(result.headers);
     headers.set("content-length", String(body.byteLength));
-    const failed = new TextDecoder().decode(body).includes("No respondió");
+    const html = new TextDecoder().decode(body);
+    // Degraded pages (Archive.org did not answer, or its full-text index was
+    // unavailable and we fell back to the catalog) are never cached, so the
+    // next request retries Archive.org live.
+    const failed = DEGRADED.some((marker) => html.includes(marker));
     const entry: Entry = {
       body,
       headers: [...headers.entries()],

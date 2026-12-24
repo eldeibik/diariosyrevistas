@@ -313,11 +313,14 @@ async function queriesFor(slug: string, clause: string): Promise<"down" | { allo
 
 // Circuit breaker: when the be-api full-text index times out or returns a gateway
 // error, skip it for a minute instead of making every search wait again.
-const FTS_DOWN_MS = 60_000;
+const FTS_DOWN_MS = 20_000;
+const FTS_DOWN_AFTER = 3;
 let ftsDownUntil = 0;
+let ftsFailures = 0;
 
 function markFtsDown() {
-  ftsDownUntil = Date.now() + FTS_DOWN_MS;
+  ftsFailures += 1;
+  if (ftsFailures >= FTS_DOWN_AFTER) ftsDownUntil = Date.now() + FTS_DOWN_MS;
 }
 
 function ftsIsDown(): boolean {
@@ -339,7 +342,13 @@ async function ftsPage(
       headers: { Accept: "application/json", "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" },
       signal: AbortSignal.timeout(TIMEOUT),
     });
-    if (response.status === 400 || response.status === 404 || response.status === 422) return "rejected";
+    if (response.status === 404 || response.status === 422) return "rejected";
+    if (response.status === 400) {
+      const text = await response.text().catch(() => "");
+      if (!/HTTP 50\d|backend encountered|timed? ?out|temporar/i.test(text)) return "rejected";
+      markFtsDown();
+      return "down";
+    }
     if (response.status === 502 || response.status === 503 || response.status === 504) {
       markFtsDown();
       return "down";
@@ -638,7 +647,8 @@ function orderRows(rows: FtsRow[], year: string, sort: string): FtsRow[] {
 }
 
 const LIVE = "https://archive.org/services/search/beta/page_production/";
-const LIVE_TIMEOUT = 8000;
+const LIVE_TIMEOUT = 14000;
+const LIVE_TRIES = 3;
 const LIVE_TTL = 24 * 60 * 60 * 1000;
 const LIVE_PAGE = 50;
 
@@ -689,32 +699,55 @@ function liveIssue(hit: LiveHit, names: Set<string>, pubName: string, pubSlug: s
 }
 
 // Circuit breaker for the beta full-text backend (shared by all publications).
-const LIVE_DOWN_MS = 60_000;
+// A single transient 502/timeout must not lock everyone out: only several
+// consecutive failures open it, and only for a short cooldown.
+const LIVE_DOWN_MS = 20_000;
+const LIVE_DOWN_AFTER = 3;
 let liveDownUntil = 0;
+let liveFailures = 0;
+
+function noteLiveFailure() {
+  liveFailures += 1;
+  if (liveFailures >= LIVE_DOWN_AFTER) liveDownUntil = Date.now() + LIVE_DOWN_MS;
+}
+
+function noteLiveSuccess() {
+  liveFailures = 0;
+  liveDownUntil = 0;
+}
+
+/** Archive.org wraps transient backend 502s in an HTTP 400 response. */
+async function transient400(response: Response): Promise<boolean> {
+  try {
+    const text = await response.text();
+    return /HTTP 50\d|backend encountered|timed? ?out|temporar/i.test(text);
+  } catch {
+    return false;
+  }
+}
 
 async function liveFetch(url: string): Promise<Response | null> {
   if (Date.now() < liveDownUntil) return null;
   const headers = { Accept: "application/json", "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" };
-  try {
-    const response = await fetch(url, { headers, signal: AbortSignal.timeout(LIVE_TIMEOUT) });
-    if (response.ok) return response;
-    if (response.status !== 429 && response.status < 500) return null;
-    if (response.status === 502 || response.status === 503 || response.status === 504) {
-      liveDownUntil = Date.now() + LIVE_DOWN_MS;
-      return null;
+  for (let attempt = 0; attempt < LIVE_TRIES; attempt += 1) {
+    if (attempt) await wait(500 * attempt + Math.floor(Math.random() * 300));
+    try {
+      const response = await fetch(url, { headers, signal: AbortSignal.timeout(LIVE_TIMEOUT) });
+      if (response.ok) {
+        noteLiveSuccess();
+        return response;
+      }
+      const retryable =
+        response.status === 429 ||
+        response.status >= 500 ||
+        (response.status === 400 && (await transient400(response)));
+      if (!retryable) return null;
+    } catch {
+      // Timed out or network error: retry below.
     }
-  } catch {
-    // Timed out or network error: the backend is struggling, don't double the wait.
-    liveDownUntil = Date.now() + LIVE_DOWN_MS;
-    return null;
   }
-  await wait(700);
-  try {
-    const response = await fetch(url, { headers, signal: AbortSignal.timeout(LIVE_TIMEOUT) });
-    return response.ok ? response : null;
-  } catch {
-    return null;
-  }
+  noteLiveFailure();
+  return null;
 }
 
 function rememberLive(key: string, result: IssueResult) {
@@ -749,27 +782,45 @@ async function liveNotes(
       rememberLive(key, fromDisk);
       return fromDisk;
     }
-    const scope = names.length === 1 ? `collection:${names[0]}` : `(${names.map((name) => `collection:${name}`).join(" OR ")})`;
-    const params = new URLSearchParams({
-      user_query: `${clause} ${scope}${yearQuery(year)}`,
-      service_backend: "fts",
-      hits_per_page: String(LIVE_PAGE),
-      page: String(safePage),
-    });
-    const response = await liveFetch(`${LIVE}?${params.toString()}`);
-    if (!response) return null;
-    const payload = (await response.json()) as {
-      response?: { body?: { hits?: { total?: number; hits?: LiveHit[] } } };
+    // Same request the Archive.org collection page makes for its "Texto"
+    // (sin=TXT) search: scoped with page_type/page_target, not collection:.
+    const urlFor = (name: string) => {
+      const params = new URLSearchParams({
+        user_query: `${clause}${yearQuery(year)}`,
+        service_backend: "fts",
+        hits_per_page: String(LIVE_PAGE),
+        page: String(safePage),
+        page_type: "collection_details",
+        page_target: name,
+      });
+      return `${LIVE}?${params.toString()}`;
     };
-    const body = payload.response?.body?.hits;
+    type LiveBody = { total?: number; hits?: LiveHit[] };
+    const bodies: (LiveBody | undefined)[] = [];
+    for (const name of names) {
+      const response = await liveFetch(urlFor(name));
+      if (!response) return null;
+      let payload: { response?: { body?: { hits?: LiveBody }; error?: unknown } };
+      try {
+        payload = (await response.json()) as typeof payload;
+      } catch {
+        return null;
+      }
+      const hits = payload.response?.body?.hits;
+      // A 200 without a hits block is not a real answer: treat it as unavailable.
+      if (!hits || typeof hits.total !== "number") return null;
+      bodies.push(hits);
+    }
     const allowed = new Set(names);
     const seen = new Set<string>();
     const items: Issue[] = [];
-    for (const hit of body?.hits ?? []) {
-      const issue = liveIssue(hit, allowed, pub.name, slug);
-      if (!issue || seen.has(issue.id)) continue;
-      seen.add(issue.id);
-      items.push(issue);
+    for (const body of bodies) {
+      for (const hit of body?.hits ?? []) {
+        const issue = liveIssue(hit, allowed, pub.name, slug);
+        if (!issue || seen.has(issue.id)) continue;
+        seen.add(issue.id);
+        items.push(issue);
+      }
     }
     if (sort === "oldest" || sort === "newest") {
       const sign = sort === "oldest" ? 1 : -1;
@@ -780,7 +831,7 @@ async function liveNotes(
         return left < right ? -sign : sign;
       });
     }
-    const total = body?.total ?? items.length;
+    const total = bodies.length === 1 ? (bodies[0]?.total ?? items.length) : Math.max(items.length, ...bodies.map((body) => body?.total ?? 0));
     const result: IssueResult = {
       ok: true,
       total,
@@ -796,6 +847,16 @@ async function liveNotes(
   });
   liveInflight.set(key, job);
   return job;
+}
+
+/** Link to the same search on Archive.org, keeping the user's query exactly as typed. */
+function archiveFallbackLink(pub: NonNullable<ReturnType<typeof getPublication>>, q: string): string {
+  const original = q.trim();
+  const names = collectionNames(pub.query || "") || (pub.collections.length ? pub.collections : null);
+  if (names?.length) {
+    return `https://archive.org/details/${encodeURIComponent(names[0])}?tab=collection&query=${encodeURIComponent(original)}&sin=TXT`;
+  }
+  return `https://archive.org/search?query=${encodeURIComponent(`${original} ${pub.name}`)}`;
 }
 
 const CATALOG_PAGE = 48;
@@ -889,7 +950,7 @@ async function catalogFallback(
         pubSlug: slug,
       });
     }
-    const archiveLink = `https://archive.org/search?query=${encodeURIComponent(`${q.trim()} ${pub.name}`)}`;
+    const archiveLink = archiveFallbackLink(pub, q);
     const result: IssueResult = {
       ok: true,
       total,

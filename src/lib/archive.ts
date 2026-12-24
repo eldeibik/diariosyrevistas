@@ -266,15 +266,27 @@ export function searchParts(raw: string): { phrases: string[]; words: string[] }
     .trim()
     .slice(0, 80);
   const phrases: string[] = [];
+  // Keep dots: initials such as "a." are part of the phrase ("jose a. ferreyra").
   const rest = trimmed.replace(/"([^"]+)"/g, (_, phrase: string) => {
-    const clean = phrase.replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
-    if (clean.length >= 2) phrases.push(clean);
+    const clean = phrase
+      .replace(/[^\p{L}\p{N}\s.]/gu, " ")
+      .replace(/(^|\s)\.+/g, "$1")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (clean.replace(/[^\p{L}\p{N}]/gu, "").length >= 2) phrases.push(clean);
     return " ";
   });
   const words = rest
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .split(/\s+/)
-    .filter((word) => word.length >= 2 && !/^(and|or|not)$/i.test(word))
+    .map((token) => {
+      const bare = token.replace(/[^\p{L}\p{N}.]/gu, "");
+      // A single-letter initial ("a.") is kept (without the dot, which the
+      // full-text backend rejects in unquoted terms) instead of being dropped.
+      if (/^\p{L}\.$/u.test(bare)) return bare.slice(0, 1);
+      const word = bare.replace(/\./g, "");
+      return word.length >= 2 ? word : "";
+    })
+    .filter((word) => word && !/^(and|or|not)$/i.test(word))
     .slice(0, 6);
   return { phrases, words };
 }
