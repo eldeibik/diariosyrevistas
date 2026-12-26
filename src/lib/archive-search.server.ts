@@ -1,12 +1,14 @@
 import { publications, type Publication } from "@/data/publications";
-import { noteClause, yearSpan, type Issue } from "@/lib/archive";
+import { noteClause, searchParts, yearSpan, type Issue } from "@/lib/archive";
+import { searchFichaNotes } from "@/lib/ficha-notes.server";
 import type { SourceOk, SourceResult } from "@/lib/source-search";
 import { diskGet, diskSet } from "@/lib/disk-cache.server";
 
 const FTS_URL = "https://archive.org/services/search/beta/page_production/";
+const BE_FTS_URL = "https://be-api.us.archive.org/fts/v1/search";
 const META_URL = "https://archive.org/advancedsearch.php";
-const TIMEOUT_MS = 20_000;
-const NEGATIVE_TTL = 60_000;
+const TIMEOUT_MS = 22_000;
+const NEGATIVE_TTL = 30_000;
 const DISK_TTL = 24 * 60 * 60 * 1000;
 const CACHE_TTL = 24 * 60 * 60 * 1000;
 const HITS_PER_PAGE = 50;
@@ -17,25 +19,47 @@ type Matcher = {
   pub: Publication;
   collections: Set<string>;
   idPrefixes: string[];
+  idContains: string[];
   idExact: Set<string>;
 };
 
 const matchers: Matcher[] = publications.map((pub) => {
   const collections = new Set(pub.collections);
   const idPrefixes: string[] = [];
+  const idContains: string[] = [];
   const idExact = new Set<string>();
   const ids = [...pub.query.matchAll(/identifier:([^\s)]+)/gi)].map((m) => m[1]);
   for (const raw of ids) {
-    const id = raw.replace(/\*$/, "");
-    if (raw.endsWith("*")) idPrefixes.push(id.toLowerCase());
-    else idExact.add(id.toLowerCase());
+    const clean = raw.replace(/^\*+|\*+$/g, "").toLowerCase();
+    if (!clean) continue;
+    if (raw.startsWith("*")) idContains.push(clean);
+    else if (raw.endsWith("*")) idPrefixes.push(clean);
+    else idExact.add(clean);
   }
   if (pub.slug === "el-grafico") {
     idExact.add("result_202611");
-    idPrefixes.push("elgrafico", "el-grafico", "elgrafico");
+    idPrefixes.push("elgrafico", "el-grafico");
   }
-  return { pub, collections, idPrefixes, idExact };
+  return { pub, collections, idPrefixes, idContains, idExact };
 });
+
+function kindOf(pub: Publication): Kind {
+  return pub.tags.includes("diarios") ? "diarios" : "revistas";
+}
+
+function collectionsForKind(kind: Kind): string[] {
+  const seen = new Set<string>();
+  for (const m of matchers) {
+    if (kindOf(m.pub) !== kind) continue;
+    for (const c of m.collections) seen.add(c);
+  }
+  return [...seen];
+}
+
+const KIND_COLLECTIONS: Record<Kind, string[]> = {
+  diarios: collectionsForKind("diarios"),
+  revistas: collectionsForKind("revistas"),
+};
 
 function matchPub(identifier: string, collections: string[]): Publication | null {
   const id = identifier.toLowerCase();
@@ -45,48 +69,52 @@ function matchPub(identifier: string, collections: string[]): Publication | null
   for (const m of matchers) {
     if (m.idExact.has(id)) return m.pub;
     if (m.idPrefixes.some((p) => id.startsWith(p))) return m.pub;
+    if (m.idContains.some((p) => id.includes(p))) return m.pub;
   }
   return null;
 }
 
-function kindOf(pub: Publication): Kind {
-  return pub.tags.includes("diarios") ? "diarios" : "revistas";
+function ftsTextClause(raw: string): string {
+  const { phrases, words } = searchParts(raw);
+  const parts = [...phrases.map((phrase) => `"${phrase}"`), ...words];
+  if (!parts.length) return "";
+  return parts.length === 1 ? parts[0] : `(${parts.join(" AND ")})`;
+}
+
+function scopedFtsQuery(q: string, cols: string[], year: string): string {
+  const text = ftsTextClause(q);
+  if (!text || !cols.length) return "";
+  const colClause = cols.length === 1 ? `collection:${cols[0]}` : `(${cols.map((c) => `collection:${c}`).join(" OR ")})`;
+  let query = `${colClause} AND ${text}`;
+  if (year) query += ` AND year:${year}`;
+  return query;
 }
 
 type RawHit = {
+  _id?: string;
   fields?: {
-    identifier?: string;
-    title?: string;
-    collection?: string[];
-    page_num?: number;
-    publicdate?: string;
-    date?: string;
+    identifier?: string | string[];
+    title?: string | string[];
+    collection?: string[] | string;
+    page_num?: number | number[];
+    publicdate?: string | string[];
+    date?: string | string[];
     __href__?: string;
     filename?: string;
   };
-  highlight?: { text?: string[] };
+  highlight?: { text?: string[] | string };
   _score?: number;
 };
 
-type FtsResponse = {
-  response?: {
-    body?: {
-      hits?: {
-        total?: number;
-        hits?: RawHit[];
-      };
-    };
-  };
+type FtsHits = {
+  total: number;
+  hits: RawHit[];
 };
 
-const rawCache = new Map<string, { at: number; data: FtsResponse | null }>();
-const rawInflight = new Map<string, Promise<FtsResponse | null>>();
+const rawCache = new Map<string, { at: number; data: FtsHits | null }>();
+const rawInflight = new Map<string, Promise<FtsHits | null>>();
 
-function rawKey(q: string, year: string, page: number): string {
-  return `raw|${q}|${year}|${page}`;
-}
-
-function rememberRaw(key: string, data: FtsResponse | null) {
+function rememberRaw(key: string, data: FtsHits | null) {
   rawCache.delete(key);
   rawCache.set(key, { at: Date.now(), data });
   while (rawCache.size > 150) {
@@ -96,26 +124,48 @@ function rememberRaw(key: string, data: FtsResponse | null) {
   }
 }
 
-async function getRawFts(q: string, year: string, page: number): Promise<FtsResponse | null> {
-  const clause = noteClause(q);
-  if (!clause) return { response: { body: { hits: { total: 0, hits: [] } } } };
-  const key = rawKey(q, year, page);
+async function fetchWithTimeout(url: string, attempts = 3): Promise<Response | null> {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (attempt) await new Promise((r) => setTimeout(r, 500 * attempt + Math.floor(Math.random() * 250)));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    try {
+      const res = await fetch(url, {
+        headers: { Accept: "application/json", "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) return res;
+      const retry400 =
+        res.status === 400 &&
+        /HTTP 50\d|backend encountered|timed? ?out|temporar/i.test(await res.clone().text().catch(() => ""));
+      if (!(res.status === 429 || res.status >= 500 || retry400)) return res;
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+async function getScopedFts(kind: Kind, q: string, year: string, page: number): Promise<FtsHits | null> {
+  const cols = KIND_COLLECTIONS[kind];
+  const userQuery = scopedFtsQuery(q, cols, year);
+  if (!userQuery) return { total: 0, hits: [] };
+  const key = `scoped2|${kind}|${userQuery}|${page}`;
   const hit = rawCache.get(key);
   if (hit) {
-    // Failures are only remembered for a minute, never for 24 h.
     const ttl = hit.data ? CACHE_TTL : NEGATIVE_TTL;
     if (Date.now() - hit.at < ttl) return hit.data;
   }
   const pending = rawInflight.get(key);
   if (pending) return pending;
-  const job = (async (): Promise<FtsResponse | null> => {
-    const fromDisk = await diskGet<FtsResponse>("raw", key, DISK_TTL);
+  const job = (async (): Promise<FtsHits | null> => {
+    const fromDisk = await diskGet<FtsHits>("raw", key, DISK_TTL);
     if (fromDisk) {
       rememberRaw(key, fromDisk);
       return fromDisk;
     }
-    let userQuery = clause;
-    if (year) userQuery += ` AND year:${year}`;
+    let data: FtsHits | null = null;
     const params = new URLSearchParams({
       user_query: userQuery,
       service_backend: "fts",
@@ -124,12 +174,33 @@ async function getRawFts(q: string, year: string, page: number): Promise<FtsResp
       aggregations: "false",
     });
     const res = await fetchWithTimeout(`${FTS_URL}?${params}`);
-    let data: FtsResponse | null = null;
     if (res?.ok) {
       try {
-        data = (await res.json()) as FtsResponse;
+        const json = (await res.json()) as { response?: { body?: { hits?: { total?: number; hits?: RawHit[] } } } };
+        const bodyHits = json.response?.body?.hits;
+        if (bodyHits && typeof bodyHits.total === "number") {
+          data = { total: bodyHits.total, hits: bodyHits.hits ?? [] };
+        }
       } catch {
         data = null;
+      }
+    }
+    if (!data) {
+      const beParams = new URLSearchParams({
+        q: userQuery,
+        size: String(HITS_PER_PAGE),
+        from: String((page - 1) * HITS_PER_PAGE),
+      });
+      const beRes = await fetchWithTimeout(`${BE_FTS_URL}?${beParams}`, 2);
+      if (beRes?.ok) {
+        try {
+          const json = (await beRes.json()) as { hits?: { total?: number; hits?: RawHit[] } };
+          if (json.hits && typeof json.hits.total === "number") {
+            data = { total: json.hits.total, hits: json.hits.hits ?? [] };
+          }
+        } catch {
+          data = null;
+        }
       }
     }
     rememberRaw(key, data);
@@ -178,43 +249,31 @@ function setFiltered(key: string, value: SourceOk, ttl = CACHE_TTL) {
   }
 }
 
-async function fetchWithTimeout(url: string, retry = true): Promise<Response | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      headers: { Accept: "application/json", "User-Agent": "DiariosYRevistas/1.0" },
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    const retry400 = res.status === 400 && retry && /HTTP 50\d|backend encountered|timed? ?out|temporar/i.test(await res.clone().text().catch(() => ""));
-    if ((res.status === 429 || res.status >= 500 || retry400) && retry) {
-      await new Promise((r) => setTimeout(r, 800));
-      return fetchWithTimeout(url, false);
-    }
-    return res;
-  } catch {
-    clearTimeout(timer);
-    if (retry) {
-      await new Promise((r) => setTimeout(r, 800));
-      return fetchWithTimeout(url, false);
-    }
-    return null;
-  }
+function strOf(value: string | string[] | undefined): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.find((v): v is string => typeof v === "string") ?? "";
+  return "";
 }
 
-function excerptOf(highlight: string[] | undefined): string | undefined {
-  if (!highlight?.length) return undefined;
-  const text = highlight.slice(0, 2).join(" … ").replace(/\s+/g, " ").trim();
+function listOf(value: string | string[] | undefined): string[] {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return value.filter((v): v is string => typeof v === "string");
+  return [];
+}
+
+function excerptOf(highlight: string[] | string | undefined): string | undefined {
+  const list = Array.isArray(highlight) ? highlight : typeof highlight === "string" ? [highlight] : [];
+  if (!list.length) return undefined;
+  const text = list.slice(0, 2).join(" … ").replace(/\s+/g, " ").trim();
   if (!text) return undefined;
   return text.length > 320 ? text.slice(0, 320) + "…" : text;
 }
 
 function dateOf(fields: RawHit["fields"]): string | undefined {
-  const raw = fields?.date || fields?.publicdate || "";
+  const raw = strOf(fields?.date) || strOf(fields?.publicdate);
   const iso = /^(\d{4}-\d{2}-\d{2})/.exec(raw)?.[1];
   if (iso) return iso;
-  const id = fields?.identifier || "";
+  const id = strOf(fields?.identifier);
   const m = /(1[89]\d\d|20\d\d)(\d\d)(\d\d)/.exec(id);
   if (m) return `${m[1]}-${m[2]}-${m[3]}`;
   return undefined;
@@ -222,13 +281,14 @@ function dateOf(fields: RawHit["fields"]): string | undefined {
 
 function rowToIssue(hit: RawHit, pub: Publication): Issue {
   const fields = hit.fields || {};
-  const id = fields.identifier || "";
-  const page = typeof fields.page_num === "number" ? fields.page_num : undefined;
+  const id = strOf(fields.identifier) || String(hit._id || "").split("|")[0];
+  const rawPage = Array.isArray(fields.page_num) ? fields.page_num[0] : fields.page_num;
+  const page = typeof rawPage === "number" && Number.isFinite(rawPage) ? Math.floor(rawPage) : undefined;
   return {
     id,
-    title: fields.title || id,
+    title: strOf(fields.title) || id,
     date: dateOf(fields),
-    collections: fields.collection || [],
+    collections: listOf(fields.collection),
     excerpt: excerptOf(hit.highlight?.text),
     page,
     href: fields.__href__ ? `https://archive.org${fields.__href__}` : undefined,
@@ -244,25 +304,26 @@ async function searchFts(
   year: string,
   page: number,
 ): Promise<SourceOk | null> {
-  const data = await getRawFts(q, year, page);
+  const data = await getScopedFts(kind, q, year, page);
   if (!data) return null;
-  const hits = data.response?.body?.hits?.hits || [];
-  const total = data.response?.body?.hits?.total || 0;
   const items: Issue[] = [];
   const seen = new Set<string>();
-  for (const hit of hits) {
+  for (const hit of data.hits) {
     const fields = hit.fields;
-    if (!fields?.identifier) continue;
-    const pub = matchPub(fields.identifier, fields.collection || []);
+    const id = strOf(fields?.identifier) || String(hit._id || "").split("|")[0];
+    if (!id) continue;
+    const cols = listOf(fields?.collection);
+    const pub = matchPub(id, cols);
     if (!pub) continue;
     if (kindOf(pub) !== kind) continue;
     if (scope && pub.slug !== scope) continue;
-    const key = `${fields.identifier}:${fields.page_num ?? ""}`;
+    const rawPage = Array.isArray(fields?.page_num) ? fields.page_num[0] : fields?.page_num;
+    const key = `${id}:${rawPage ?? ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
     items.push(rowToIssue(hit, pub));
   }
-  const pages = Math.max(1, Math.ceil(total / HITS_PER_PAGE));
+  const pages = Math.max(1, Math.ceil(data.total / HITS_PER_PAGE));
   const facetsMap = new Map<string, { id: string; name: string; count: number }>();
   for (const item of items) {
     if (!item.pubSlug) continue;
@@ -273,7 +334,7 @@ async function searchFts(
   return {
     ok: true,
     at: Date.now(),
-    total,
+    total: data.total,
     page,
     pages,
     items,
@@ -289,8 +350,8 @@ async function searchMeta(
   year: string,
   page: number,
 ): Promise<SourceOk | null> {
-  const clause = noteClause(q);
-  if (!clause) return { ok: true, at: Date.now(), total: 0, page, pages: 0, items: [], facets: [] };
+  const text = ftsTextClause(q) || noteClause(q);
+  if (!text) return { ok: true, at: Date.now(), total: 0, page, pages: 0, items: [], facets: [] };
   const relevant = matchers.filter((m) => {
     if (scope && m.pub.slug !== scope) return false;
     if (kindOf(m.pub) !== kind) return false;
@@ -299,33 +360,35 @@ async function searchMeta(
   if (!relevant.length) return { ok: true, at: Date.now(), total: 0, page, pages: 0, items: [], facets: [] };
   const cols = [...new Set(relevant.flatMap((m) => [...m.collections]))];
   const colClause = cols.map((c) => `collection:${c}`).join(" OR ");
-  let query = `${clause} AND (${colClause})`;
+  let query = `${text} AND (${colClause})`;
   if (year) query += ` AND year:${year}`;
   const params = new URLSearchParams();
   params.set("q", query);
   params.append("fl[]", "identifier");
   params.append("fl[]", "title");
   params.append("fl[]", "date");
+  params.append("fl[]", "collection");
   params.set("rows", String(HITS_PER_PAGE));
   params.set("page", String(page));
   params.set("output", "json");
-  const res = await fetchWithTimeout(`${META_URL}?${params}`);
+  const res = await fetchWithTimeout(`${META_URL}?${params}`, 2);
   if (!res?.ok) return null;
   const data = (await res.json()) as {
-    response?: { numFound?: number; docs?: { identifier?: string; title?: string; date?: string }[] };
+    response?: { numFound?: number; docs?: { identifier?: string; title?: string; date?: string; collection?: string[] | string }[] };
   };
   const docs = data.response?.docs || [];
   const total = data.response?.numFound || 0;
   const items: Issue[] = [];
   for (const doc of docs) {
     if (!doc.identifier) continue;
-    const pub = matchPub(doc.identifier, []);
+    const docCols = listOf(doc.collection);
+    const pub = matchPub(doc.identifier, docCols);
     if (!pub || kindOf(pub) !== kind || (scope && pub.slug !== scope)) continue;
     items.push({
       id: doc.identifier,
       title: doc.title || doc.identifier,
       date: doc.date?.slice(0, 10),
-      collections: [],
+      collections: docCols,
       pubName: pub.name,
       pubSlug: pub.slug,
     });
@@ -351,7 +414,25 @@ async function searchArchiveUncached(
   const year = yearSpan(input.year, input.until);
   const scope = input.scope?.trim() || "";
   const page = Math.max(1, Math.floor(input.page || 1));
-  const key = `${q}|${kind}|${scope}|${year}|${page}|fts`;
+
+  // When scoped to a single publication, use searchFichaNotes so both collection
+  // and identifier-based publications work identically to /p/<slug>.
+  if (scope) {
+    const ficha = await searchFichaNotes({ slug: scope, q, year, page, sort: "relevance" });
+    if (!ficha.ok) return { ok: false };
+    return {
+      ok: true,
+      at: Date.now(),
+      total: ficha.total,
+      page: ficha.page,
+      pages: ficha.pages,
+      items: ficha.items,
+      facets: [],
+      aside: ficha.notice,
+    };
+  }
+
+  const key = `v2|${q}|${kind}|${scope}|${year}|${page}|fts`;
   const cached = await getFilteredAny(key);
   if (cached) return cached;
   const fts = await searchFts(q, kind, scope, year, page);
@@ -359,7 +440,7 @@ async function searchArchiveUncached(
     rememberFiltered(key, fts);
     return fts;
   }
-  const metaKey = `${q}|${kind}|${scope}|${year}|${page}|meta`;
+  const metaKey = `v2|${q}|${kind}|${scope}|${year}|${page}|meta`;
   const metaCached = await getFilteredAny(metaKey);
   if (metaCached) return metaCached;
   const meta = await searchMeta(q, kind, scope, year, page);

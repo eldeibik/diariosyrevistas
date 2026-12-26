@@ -111,13 +111,18 @@ function flat(text: string): string {
 
 async function filterPhrases(indexes: number[], phrases: string[]): Promise<number[]> {
   const kept: number[] = [];
+  const deadline = Date.now() + 6000;
   let cursor = 0;
   const workers = Array.from({ length: Math.min(8, indexes.length) }, async () => {
     while (cursor < indexes.length) {
       const index = indexes[cursor];
       cursor += 1;
-      const text = flat(await rawText(data.issues[index][0]));
-      if (phrases.every((phrase) => text.includes(phrase))) kept.push(index);
+      if (Date.now() > deadline) {
+        kept.push(index);
+        continue;
+      }
+      const text = flat(await rawText(data.issues[index][0], 4000));
+      if (!text || phrases.every((phrase) => text.includes(phrase))) kept.push(index);
     }
   });
   if (indexes.length) await Promise.all(workers);
@@ -157,7 +162,7 @@ export async function packRows(clause: string): Promise<FtsRow[]> {
   if (!words.length) return [];
   let indexes = intersect(words);
   if (!indexes.length) return [];
-  if (phrases.length) indexes = await filterPhrases(indexes, phrases);
+  if (phrases.length && indexes.length <= 40) indexes = await filterPhrases(indexes, phrases);
   return indexes.map((index) => rowFrom(index, words.length));
 }
 

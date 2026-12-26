@@ -267,13 +267,15 @@ async function identifiersFor(query: string): Promise<string[] | null> {
 }
 
 function identifierQueries(clause: string, ids: string[]): string[] {
+  const text = ftsTextClause(clause) || clause;
+  const wrapped = text.includes(" ") ? `(${text})` : text;
   const queries: string[] = [];
   let bucket: string[] = [];
   let length = 0;
   const flush = () => {
     if (!bucket.length) return;
     const body = bucket.map((id) => `identifier:"${id.replace(/"/g, "")}"`).join(" OR ");
-    queries.push(bucket.length === 1 ? `${clause} AND ${body}` : `${clause} AND (${body})`);
+    queries.push(bucket.length === 1 ? `${wrapped} AND ${body}` : `${wrapped} AND (${body})`);
     bucket = [];
     length = 0;
   };
@@ -309,24 +311,28 @@ async function queriesFor(slug: string, clause: string, year = ""): Promise<"dow
   if (!pub) return "down";
   const collections = collectionNames(pub.query);
   if (collections) return { allow: new Set(), queries: [collectionQuery(clause, collections, year)] };
-  const [listed, addedGrafico] = await Promise.all([
-    identifiersFor(pub.query),
-    slug === "el-grafico" ? identifiersFor("identifier:elgrafico-*") : Promise.resolve(null),
-  ]);
-  if (!listed) return "down";
-  let ids = listed;
   if (slug === "el-grafico") {
-    const added = addedGrafico;
-    ids = [...new Set([...GRAFICO_IDS, ...(added ?? []), ...ids])];
+    const text = ftsTextClause(clause) || clause;
+    const wrapped = text.includes(" ") ? `(${text})` : text;
+    const scope = [
+      "identifier:elgrafico*",
+      "identifier:el-grafico*",
+      "identifier:ElGrafico*",
+      ...GRAFICO_IDS.map((id) => `identifier:"${id}"`),
+    ].join(" OR ");
+    const yq = yearQuery(year).trim();
+    const query = `${wrapped} AND (${scope})${yq ? ` AND ${yq}` : ""}`;
+    return { allow: new Set(), queries: [query] };
   }
-  if (!ids.length) return "down";
-  return { allow: new Set(ids), queries: identifierQueries(clause, ids) };
+  const listed = await identifiersFor(pub.query);
+  if (!listed || !listed.length) return "down";
+  return { allow: new Set(listed), queries: identifierQueries(clause, listed) };
 }
 
 // Circuit breaker: when the be-api full-text index times out or returns a gateway
 // error, skip it for a minute instead of making every search wait again.
-const FTS_DOWN_MS = 20_000;
-const FTS_DOWN_AFTER = 3;
+const FTS_DOWN_MS = 10_000;
+const FTS_DOWN_AFTER = 8;
 let ftsDownUntil = 0;
 let ftsFailures = 0;
 
@@ -335,7 +341,17 @@ function markFtsDown() {
   if (ftsFailures >= FTS_DOWN_AFTER) ftsDownUntil = Date.now() + FTS_DOWN_MS;
 }
 
+function markFtsUp() {
+  ftsFailures = 0;
+  ftsDownUntil = 0;
+}
+
 function ftsIsDown(): boolean {
+  if (ftsDownUntil && Date.now() >= ftsDownUntil) {
+    ftsFailures = 0;
+    ftsDownUntil = 0;
+    return false;
+  }
   return Date.now() < ftsDownUntil;
 }
 
@@ -366,6 +382,7 @@ async function ftsPage(
       return "down";
     }
     if (!response.ok) return null;
+    markFtsUp();
     const payload = (await response.json()) as { hits?: { total?: number; hits?: RawHit[] } };
     return { total: payload.hits?.total ?? 0, hits: payload.hits?.hits ?? [] };
   } catch {
@@ -403,11 +420,14 @@ async function loadWindow(q: string, from: number, size: number): Promise<{ tota
   return { total: left.total || right.total, hits: [...left.hits, ...right.hits] };
 }
 
+const MAX_FTS_ROWS = 400;
+
 async function fetchQuery(q: string): Promise<{ total: number; hits: RawHit[] } | "rejected"> {
   const first = await loadWindow(q, 0, WINDOW);
   if (first === "rejected") return first;
+  const limit = Math.min(first.total, MAX_FTS_ROWS);
   const offsets: number[] = [];
-  for (let from = WINDOW; from < first.total; from += WINDOW) offsets.push(from);
+  for (let from = WINDOW; from < limit; from += WINDOW) offsets.push(from);
   const hits = [...first.hits];
   let cursor = 0;
   const workers = Array.from({ length: Math.min(CONCURRENCY, offsets.length) }, async () => {
@@ -531,9 +551,22 @@ async function loadRows(slug: string, clause: string, year = ""): Promise<FtsRow
       const planned = await queriesFor(slug, clause, year);
       if (planned === "down") throw new Error("down");
       const pub = getPublication(slug);
-      const batches = await Promise.all(planned.queries.map((query) => fetchQuery(query)));
-      if (batches.some((batch) => batch === "rejected")) throw new Error("down");
-      const hits = batches.flatMap((batch) => (batch === "rejected" ? [] : batch.hits));
+      const batches: ({ total: number; hits: RawHit[] } | "rejected" | null)[] = new Array(planned.queries.length).fill(null);
+      let qCursor = 0;
+      const qWorkers = Array.from({ length: Math.min(3, planned.queries.length) }, async () => {
+        while (qCursor < planned.queries.length) {
+          const idx = qCursor++;
+          try {
+            batches[idx] = await fetchQuery(planned.queries[idx]);
+          } catch {
+            batches[idx] = null;
+          }
+        }
+      });
+      await Promise.all(qWorkers);
+      const okBatches = batches.filter((b): b is { total: number; hits: RawHit[] } => b !== null && b !== "rejected");
+      if (!okBatches.length) throw new Error("down");
+      const hits = okBatches.flatMap((batch) => batch.hits);
       rows = rowsFrom(hits, planned.allow, pub?.name || "", slug, pub?.to || 2100);
     } catch (error) {
       if (slug !== "el-grafico") throw error;
@@ -599,7 +632,7 @@ function pickPrinted(text: string, year: number): string {
 
 const printedCache = new Map<string, string>();
 
-async function printedDate(id: string, stem: string, year: number): Promise<string> {
+async function printedDate(id: string, stem: string, year: number, timeoutMs = 2500): Promise<string> {
   const key = `${id}/${stem}`;
   const saved = printedCache.get(key);
   if (saved != null) return saved;
@@ -608,7 +641,7 @@ async function printedDate(id: string, stem: string, year: number): Promise<stri
       `https://archive.org/download/${encodeURIComponent(id)}/${encodeURIComponent(stem)}_hocr_searchtext.txt.gz`,
       {
         headers: { "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" },
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(timeoutMs),
       },
     );
     if (!response.ok) return "";
@@ -624,15 +657,19 @@ async function printedDate(id: string, stem: string, year: number): Promise<stri
 export async function withPrintedDates(items: Issue[]): Promise<Issue[]> {
   let cursor = 0;
   const out = items.slice();
+  const deadline = Date.now() + 2500;
   const workers = Array.from({ length: Math.min(6, items.length) }, async () => {
     while (cursor < items.length) {
       const index = cursor;
       cursor += 1;
+      if (Date.now() > deadline) continue;
       const issue = items[index];
       if (!issue?.date || !/^\d{4}$/.test(issue.date) || !issue.pdf) continue;
       const file = bundledPdf(issue.pdf);
       if (!file) continue;
-      const iso = await printedDate(file.id, file.stem, Number(issue.date));
+      const remaining = deadline - Date.now();
+      if (remaining < 300) continue;
+      const iso = await printedDate(file.id, file.stem, Number(issue.date), remaining);
       if (iso) out[index] = { ...issue, date: iso };
     }
   });
@@ -661,7 +698,7 @@ function orderRows(rows: FtsRow[], year: string, sort: string): FtsRow[] {
 
 const LIVE = "https://archive.org/services/search/beta/page_production/";
 const LIVE_TIMEOUT = 22000;
-const LIVE_TRIES = 3;
+const LIVE_TRIES = 4;
 const LIVE_TTL = 24 * 60 * 60 * 1000;
 const LIVE_PAGE = 50;
 const LIVE_SORT_MAX_TOTAL = 400;
@@ -722,8 +759,8 @@ function liveIssue(hit: LiveHit, names: Set<string>, pubName: string, pubSlug: s
 
 // Circuit breaker for the beta full-text backend (shared by all publications).
 // Only several consecutive failures open it, and only for a short cooldown.
-const LIVE_DOWN_MS = 15_000;
-const LIVE_DOWN_AFTER = 6;
+const LIVE_DOWN_MS = 10_000;
+const LIVE_DOWN_AFTER = 8;
 let liveDownUntil = 0;
 let liveFailures = 0;
 
@@ -748,6 +785,10 @@ async function transient400(response: Response): Promise<boolean> {
 }
 
 async function liveFetch(url: string): Promise<Response | null> {
+  if (liveDownUntil && Date.now() >= liveDownUntil) {
+    liveFailures = 0;
+    liveDownUntil = 0;
+  }
   if (Date.now() < liveDownUntil) return null;
   const headers = { Accept: "application/json", "User-Agent": "DiariosYRevistas/1.0 (hemeroteca argentina)" };
   for (let attempt = 0; attempt < LIVE_TRIES; attempt += 1) {
@@ -1057,7 +1098,9 @@ async function catalogFallback(
   const pending = catalogInflight.get(key);
   if (pending) return pending;
   const job = (async (): Promise<IssueResult | null> => {
-    let query = `${clause} AND ${scope}`;
+    const text = ftsTextClause(clause) || clause;
+    const wrapped = text.includes(" ") ? `(${text})` : text;
+    let query = `${wrapped} AND ${scope}`;
     const yq = yearQuery(year).trim();
     if (yq) query += ` AND ${yq}`;
     const params = new URLSearchParams();
