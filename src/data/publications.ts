@@ -239,8 +239,8 @@ export const publications: Publication[] = [
   },
   {
     slug: "cronica-rosario",
-    name: "Crónica",
-    masthead: "Crónica",
+    name: "Crónica (Rosario)",
+    masthead: "Crónica (Rosario)",
     aka: ["cronica rosario"],
     city: "Rosario",
     years: "1947–1976",
