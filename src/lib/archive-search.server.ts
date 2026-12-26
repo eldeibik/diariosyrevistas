@@ -5,7 +5,7 @@ import { diskGet, diskSet } from "@/lib/disk-cache.server";
 
 const FTS_URL = "https://archive.org/services/search/beta/page_production/";
 const META_URL = "https://archive.org/advancedsearch.php";
-const TIMEOUT_MS = 12_000;
+const TIMEOUT_MS = 20_000;
 const NEGATIVE_TTL = 60_000;
 const DISK_TTL = 24 * 60 * 60 * 1000;
 const CACHE_TTL = 24 * 60 * 60 * 1000;
@@ -115,12 +115,13 @@ async function getRawFts(q: string, year: string, page: number): Promise<FtsResp
       return fromDisk;
     }
     let userQuery = clause;
-    if (year) userQuery += ` year:${year}`;
+    if (year) userQuery += ` AND year:${year}`;
     const params = new URLSearchParams({
       user_query: userQuery,
       service_backend: "fts",
       hits_per_page: String(HITS_PER_PAGE),
       page: String(page),
+      aggregations: "false",
     });
     const res = await fetchWithTimeout(`${FTS_URL}?${params}`);
     let data: FtsResponse | null = null;
@@ -186,7 +187,8 @@ async function fetchWithTimeout(url: string, retry = true): Promise<Response | n
       signal: controller.signal,
     });
     clearTimeout(timer);
-    if ((res.status === 429 || res.status >= 500) && retry) {
+    const retry400 = res.status === 400 && retry && /HTTP 50\d|backend encountered|timed? ?out|temporar/i.test(await res.clone().text().catch(() => ""));
+    if ((res.status === 429 || res.status >= 500 || retry400) && retry) {
       await new Promise((r) => setTimeout(r, 800));
       return fetchWithTimeout(url, false);
     }

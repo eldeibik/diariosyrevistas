@@ -1,6 +1,6 @@
 import { gunzipSync } from "node:zlib";
 import { getPublication } from "@/data/publications";
-import { collectionNames, noteClause, yearHit, type Issue, type IssueResult } from "@/lib/archive";
+import { collectionNames, noteClause, searchParts, yearHit, type Issue, type IssueResult } from "@/lib/archive";
 import { SORTED_PAGE, slicePage, type FtsRow } from "@/lib/sorted-fts";
 import { diskGet, diskSet } from "@/lib/disk-cache.server";
 
@@ -287,17 +287,28 @@ function identifierQueries(clause: string, ids: string[]): string[] {
   return queries;
 }
 
-function collectionQuery(clause: string, names: string[]): string {
-  const body = names.map((name) => `collection:${name}`).join(" OR ");
-  const scope = names.length === 1 ? body : `(${body})`;
-  return `!L ${scope} ${clause}`;
+function ftsTextClause(raw: string): string {
+  const { phrases, words } = searchParts(raw);
+  return [...phrases.map((phrase) => `"${phrase}"`), ...words].join(" AND ");
 }
 
-async function queriesFor(slug: string, clause: string): Promise<"down" | { allow: Set<string>; queries: string[] }> {
+function ftsScope(names: string[]): string {
+  const body = names.map((name) => `collection:${name}`).join(" OR ");
+  return names.length === 1 ? body : `(${body})`;
+}
+
+function collectionQuery(clause: string, names: string[], year = ""): string {
+  const parts = [ftsScope(names), ftsTextClause(clause) || clause];
+  const yq = yearQuery(year).trim();
+  if (yq) parts.push(yq);
+  return parts.join(" AND ");
+}
+
+async function queriesFor(slug: string, clause: string, year = ""): Promise<"down" | { allow: Set<string>; queries: string[] }> {
   const pub = getPublication(slug);
   if (!pub) return "down";
   const collections = collectionNames(pub.query);
-  if (collections) return { allow: new Set(), queries: [collectionQuery(clause, collections)] };
+  if (collections) return { allow: new Set(), queries: [collectionQuery(clause, collections, year)] };
   const [listed, addedGrafico] = await Promise.all([
     identifiersFor(pub.query),
     slug === "el-grafico" ? identifiersFor("identifier:elgrafico-*") : Promise.resolve(null),
@@ -502,8 +513,8 @@ function rememberRows(key: string, rows: FtsRow[]) {
   }
 }
 
-async function loadRows(slug: string, clause: string): Promise<FtsRow[]> {
-  const key = `${slug}|${clause}`;
+async function loadRows(slug: string, clause: string, year = ""): Promise<FtsRow[]> {
+  const key = `${slug}|${clause}|${year}`;
   const saved = noteCache.get(key);
   if (saved && Date.now() - saved.at < TTL) return saved.rows;
   const pending = inflight.get(key);
@@ -517,7 +528,7 @@ async function loadRows(slug: string, clause: string): Promise<FtsRow[]> {
     let rows: FtsRow[] = [];
     let failed = false;
     try {
-      const planned = await queriesFor(slug, clause);
+      const planned = await queriesFor(slug, clause, year);
       if (planned === "down") throw new Error("down");
       const pub = getPublication(slug);
       const batches = await Promise.all(planned.queries.map((query) => fetchQuery(query)));
@@ -649,26 +660,33 @@ function orderRows(rows: FtsRow[], year: string, sort: string): FtsRow[] {
 }
 
 const LIVE = "https://archive.org/services/search/beta/page_production/";
-const LIVE_TIMEOUT = 14000;
+const LIVE_TIMEOUT = 22000;
 const LIVE_TRIES = 3;
 const LIVE_TTL = 24 * 60 * 60 * 1000;
 const LIVE_PAGE = 50;
-const LIVE_SMALL_PAGE = 10;
+const LIVE_SORT_MAX_TOTAL = 400;
 
 type LiveHit = {
+  _id?: string;
   fields?: {
-    identifier?: string;
-    title?: string;
+    identifier?: string | string[];
+    title?: string | string[];
     collection?: string[] | string;
-    page_num?: number;
-    date?: string;
+    page_num?: number | number[];
+    date?: string | string[];
   };
   highlight?: { text?: unknown };
   _score?: number;
 };
 
+type LivePageData = {
+  total: number;
+  items: Issue[];
+};
+
 const liveCache = new Map<string, { at: number; result: IssueResult }>();
 const liveInflight = new Map<string, Promise<IssueResult | null>>();
+const sortedItemsCache = new Map<string, { at: number; total: number; items: Issue[] }>();
 
 function yearQuery(year: string): string {
   if (/^(?:17|18|19|20)\d{2}$/.test(year)) return ` year:${year}`;
@@ -679,16 +697,17 @@ function yearQuery(year: string): string {
 
 function liveIssue(hit: LiveHit, names: Set<string>, pubName: string, pubSlug: string): Issue | null {
   const fields = hit.fields;
-  const identifier = textOf(fields?.identifier);
+  const identifier = textOf(fields?.identifier) || String(hit._id || "").split("|")[0];
   if (!identifier) return null;
   const collections = Array.isArray(fields?.collection)
     ? fields.collection.filter((item): item is string => typeof item === "string")
     : typeof fields?.collection === "string"
       ? [fields.collection]
       : [];
-  if (names.size && !collections.some((name) => names.has(name))) return null;
+  if (names.size && collections.length && !collections.some((name) => names.has(name))) return null;
   const date = compactDate(identifier) || isoText(textOf(fields?.date)) || undefined;
-  const page = typeof fields?.page_num === "number" && Number.isFinite(fields.page_num) ? Math.floor(fields.page_num) : undefined;
+  const rawPage = Array.isArray(fields?.page_num) ? fields.page_num[0] : fields?.page_num;
+  const page = typeof rawPage === "number" && Number.isFinite(rawPage) ? Math.floor(rawPage) : undefined;
   return {
     id: identifier,
     title: textOf(fields?.title) || identifier,
@@ -702,10 +721,9 @@ function liveIssue(hit: LiveHit, names: Set<string>, pubName: string, pubSlug: s
 }
 
 // Circuit breaker for the beta full-text backend (shared by all publications).
-// A single transient 502/timeout must not lock everyone out: only several
-// consecutive failures open it, and only for a short cooldown.
-const LIVE_DOWN_MS = 20_000;
-const LIVE_DOWN_AFTER = 3;
+// Only several consecutive failures open it, and only for a short cooldown.
+const LIVE_DOWN_MS = 15_000;
+const LIVE_DOWN_AFTER = 6;
 let liveDownUntil = 0;
 let liveFailures = 0;
 
@@ -753,6 +771,102 @@ async function liveFetch(url: string): Promise<Response | null> {
   return null;
 }
 
+/**
+ * Fetch one page of FTS hits from Archive.org's page_production search endpoint
+ * WITHOUT page_type=collection_details and WITH aggregations=false so Archive.org
+ * skips its fragile collection_materialization and facet__* child requests.
+ */
+async function fetchLiveProductionPage(
+  userQuery: string,
+  pageNo: number,
+  perPage: number,
+  allowed: Set<string>,
+  pubName: string,
+  pubSlug: string,
+): Promise<LivePageData | null> {
+  const params = new URLSearchParams({
+    user_query: userQuery,
+    service_backend: "fts",
+    hits_per_page: String(perPage),
+    page: String(pageNo),
+    aggregations: "false",
+  });
+  const response = await liveFetch(`${LIVE}?${params.toString()}`);
+  if (!response) return null;
+  let payload: { response?: { body?: { hits?: { total?: number; hits?: LiveHit[] } }; error?: unknown } };
+  try {
+    payload = (await response.json()) as typeof payload;
+  } catch {
+    return null;
+  }
+  const hits = payload.response?.body?.hits;
+  if (!hits || typeof hits.total !== "number") return null;
+  const seen = new Set<string>();
+  const items: Issue[] = [];
+  for (const hit of hits.hits ?? []) {
+    const issue = liveIssue(hit, allowed, pubName, pubSlug);
+    if (!issue || seen.has(issue.id)) continue;
+    seen.add(issue.id);
+    items.push(issue);
+  }
+  return { total: hits.total, items };
+}
+
+/**
+ * Single-page fallback directly against be-api.us.archive.org/fts/v1/search
+ * using the exact same Lucene query, so we never need to download all hits
+ * when page_production has a transient hiccup.
+ */
+async function fetchBeApiSinglePage(
+  userQuery: string,
+  pageNo: number,
+  perPage: number,
+  allowed: Set<string>,
+  pubName: string,
+  pubSlug: string,
+): Promise<LivePageData | null> {
+  const from = (pageNo - 1) * perPage;
+  const batch = await untilPage(userQuery, from, perPage);
+  if (!batch || batch === "rejected") return null;
+  const seen = new Set<string>();
+  const items: Issue[] = [];
+  for (const hit of batch.hits) {
+    const issue = liveIssue(hit as LiveHit, allowed, pubName, pubSlug);
+    if (!issue || seen.has(issue.id)) continue;
+    seen.add(issue.id);
+    items.push(issue);
+  }
+  return { total: batch.total, items };
+}
+
+async function fetchLivePage(
+  userQuery: string,
+  pageNo: number,
+  perPage: number,
+  allowed: Set<string>,
+  pubName: string,
+  pubSlug: string,
+): Promise<LivePageData | null> {
+  const primary = await fetchLiveProductionPage(userQuery, pageNo, perPage, allowed, pubName, pubSlug);
+  if (primary) return primary;
+  return fetchBeApiSinglePage(userQuery, pageNo, perPage, allowed, pubName, pubSlug);
+}
+
+function sortIssuesByDate(items: Issue[], sort: "oldest" | "newest"): Issue[] {
+  const sign = sort === "oldest" ? 1 : -1;
+  return items.slice().sort((a, b) => {
+    const left = stampOf(a.date, yearIn(a.date || ""));
+    const right = stampOf(b.date, yearIn(b.date || ""));
+    if (!left && right) return 1;
+    if (left && !right) return -1;
+    if (left !== right) return left < right ? -sign : sign;
+    const an = issueNumberOf(a);
+    const bn = issueNumberOf(b);
+    if (an !== bn) return an < bn ? -sign : sign;
+    return a.id.localeCompare(b.id);
+  });
+}
+
 function rememberLive(key: string, result: IssueResult) {
   liveCache.delete(key);
   liveCache.set(key, { at: Date.now(), result });
@@ -760,6 +874,16 @@ function rememberLive(key: string, result: IssueResult) {
     const oldest = liveCache.keys().next().value;
     if (!oldest) break;
     liveCache.delete(oldest);
+  }
+}
+
+function rememberSortedItems(key: string, total: number, items: Issue[]) {
+  sortedItemsCache.delete(key);
+  sortedItemsCache.set(key, { at: Date.now(), total, items });
+  while (sortedItemsCache.size > 60) {
+    const oldest = sortedItemsCache.keys().next().value;
+    if (!oldest) break;
+    sortedItemsCache.delete(oldest);
   }
 }
 
@@ -774,7 +898,8 @@ async function liveNotes(
   const names = collectionNames(pub?.query || "") || (pub?.collections.length ? pub.collections : null);
   if (!pub || !names?.length) return null;
   const safePage = Math.min(200, Math.max(1, Math.floor(page || 1)));
-  const key = `${slug}|${clause}|${year}|${sort}|${safePage}`;
+  const userQuery = collectionQuery(clause, names, year);
+  const key = `${slug}|${userQuery}|${sort}|${safePage}`;
   const saved = liveCache.get(key);
   if (saved && Date.now() - saved.at < LIVE_TTL) return saved.result;
   const pending = liveInflight.get(key);
@@ -785,73 +910,86 @@ async function liveNotes(
       rememberLive(key, fromDisk);
       return fromDisk;
     }
-    // Same request the Archive.org collection page makes for its "Texto"
-    // (sin=TXT) search: scoped with page_type/page_target, not collection:.
-    const urlFor = (name: string, perPage = LIVE_PAGE, pageNo = safePage) => {
-      const params = new URLSearchParams({
-        user_query: `${clause}${yearQuery(year)}`,
-        service_backend: "fts",
-        hits_per_page: String(perPage),
-        page: String(pageNo),
-        page_type: "collection_details",
-        page_target: name,
-      });
-      return `${LIVE}?${params.toString()}`;
-    };
-    type LiveBody = { total?: number; hits?: LiveHit[] };
-    const bodies: (LiveBody | undefined)[] = [];
-    let perPage = LIVE_PAGE;
-    for (const name of names) {
-      let response = await liveFetch(urlFor(name));
-      if (!response && safePage === 1 && names.length === 1) {
-        // Archive.org's FTS backend fails some queries when asked for 50 hits
-        // (HTTP 400 wrapping a backend 502) but answers the same query with 10.
-        response = await liveFetch(urlFor(name, LIVE_SMALL_PAGE, 1));
-        if (response) perPage = LIVE_SMALL_PAGE;
-      }
-      if (!response) return null;
-      let payload: { response?: { body?: { hits?: LiveBody }; error?: unknown } };
-      try {
-        payload = (await response.json()) as typeof payload;
-      } catch {
-        return null;
-      }
-      const hits = payload.response?.body?.hits;
-      // A 200 without a hits block is not a real answer: treat it as unavailable.
-      if (!hits || typeof hits.total !== "number") return null;
-      bodies.push(hits);
-    }
     const allowed = new Set(names);
-    const seen = new Set<string>();
-    const items: Issue[] = [];
-    for (const body of bodies) {
-      for (const hit of body?.hits ?? []) {
-        const issue = liveIssue(hit, allowed, pub.name, slug);
-        if (!issue || seen.has(issue.id)) continue;
-        seen.add(issue.id);
-        items.push(issue);
-      }
-    }
+
+    // Date-sorted searches: Archive.org's FTS backend does not support sort=date:asc/desc,
+    // so for manageable result sets (<= LIVE_SORT_MAX_TOTAL) we collect all pages and sort
+    // chronologically across the full result set, then slice the requested page.
     if (sort === "oldest" || sort === "newest") {
-      const sign = sort === "oldest" ? 1 : -1;
-      items.sort((a, b) => {
-        const left = stampOf(a.date, yearIn(a.date || ""));
-        const right = stampOf(b.date, yearIn(b.date || ""));
-        if (left === right) return 0;
-        return left < right ? -sign : sign;
-      });
+      const poolKey = `${slug}|${userQuery}`;
+      let pool = sortedItemsCache.get(poolKey);
+      if (pool && Date.now() - pool.at >= LIVE_TTL) pool = undefined;
+      if (!pool) {
+        const first = await fetchLivePage(userQuery, 1, LIVE_PAGE, allowed, pub.name, slug);
+        if (!first) return null;
+        if (first.total <= LIVE_PAGE) {
+          pool = { at: Date.now(), total: first.total, items: first.items };
+          rememberSortedItems(poolKey, pool.total, pool.items);
+        } else if (first.total <= LIVE_SORT_MAX_TOTAL) {
+          const totalPages = Math.ceil(first.total / LIVE_PAGE);
+          const extraPages = Array.from({ length: totalPages - 1 }, (_, i) => i + 2);
+          const seen = new Set(first.items.map((item) => item.id));
+          const allItems = first.items.slice();
+          let cursor = 0;
+          const workers = Array.from({ length: Math.min(3, extraPages.length) }, async () => {
+            while (cursor < extraPages.length) {
+              const p = extraPages[cursor];
+              cursor += 1;
+              const batch = await fetchLivePage(userQuery, p, LIVE_PAGE, allowed, pub.name, slug);
+              if (!batch) continue;
+              for (const item of batch.items) {
+                if (seen.has(item.id)) continue;
+                seen.add(item.id);
+                allItems.push(item);
+              }
+            }
+          });
+          await Promise.all(workers);
+          pool = { at: Date.now(), total: Math.max(first.total, allItems.length), items: allItems };
+          rememberSortedItems(poolKey, pool.total, pool.items);
+        } else {
+          // Very large result set: fetch requested page and sort that page by date.
+          const target = safePage === 1 ? first : await fetchLivePage(userQuery, safePage, LIVE_PAGE, allowed, pub.name, slug);
+          if (!target) return null;
+          const result: IssueResult = {
+            ok: true,
+            total: target.total,
+            page: safePage,
+            pages: Math.max(1, Math.ceil(target.total / LIVE_PAGE)),
+            items: sortIssuesByDate(target.items, sort),
+          };
+          rememberLive(key, result);
+          void diskSet("live", key, result);
+          return result;
+        }
+      }
+      const ordered = sortIssuesByDate(pool.items, sort);
+      const total = ordered.length;
+      const pages = Math.max(1, Math.ceil(total / LIVE_PAGE));
+      const clampedPage = Math.min(safePage, pages);
+      const start = (clampedPage - 1) * LIVE_PAGE;
+      const result: IssueResult = {
+        ok: true,
+        total,
+        page: clampedPage,
+        pages,
+        items: ordered.slice(start, start + LIVE_PAGE),
+      };
+      rememberLive(key, result);
+      void diskSet("live", key, result);
+      return result;
     }
-    const total = bodies.length === 1 ? (bodies[0]?.total ?? items.length) : Math.max(items.length, ...bodies.map((body) => body?.total ?? 0));
+
+    // Relevance order (default): fetch only the requested page.
+    const pageData = await fetchLivePage(userQuery, safePage, LIVE_PAGE, allowed, pub.name, slug);
+    if (!pageData) return null;
     const result: IssueResult = {
       ok: true,
-      total,
+      total: pageData.total,
       page: safePage,
-      pages: Math.max(1, Math.ceil(total / LIVE_PAGE)),
-      items,
+      pages: Math.max(1, Math.ceil(pageData.total / LIVE_PAGE)),
+      items: pageData.items,
     };
-    // Partial first page (10 hits): return it but do not cache it for a day,
-    // so a later request can still get the full result.
-    if (perPage !== LIVE_PAGE) return result;
     rememberLive(key, result);
     void diskSet("live", key, result);
     return result;
@@ -862,14 +1000,17 @@ async function liveNotes(
   return job;
 }
 
-/** Link to the same search on Archive.org, keeping the user's query exactly as typed. */
-function archiveFallbackLink(pub: NonNullable<ReturnType<typeof getPublication>>, q: string): string {
+/** Link to the same search on Archive.org, keeping the user's query and year filter. */
+function archiveFallbackLink(pub: NonNullable<ReturnType<typeof getPublication>>, q: string, year = ""): string {
   const original = q.trim();
   const names = collectionNames(pub.query || "") || (pub.collections.length ? pub.collections : null);
+  const yearParam = /^(?:17|18|19|20)\d{2}$/.test(year)
+    ? `&and%5B%5D=${encodeURIComponent(`year:"${year}"`)}`
+    : "";
   if (names?.length) {
-    return `https://archive.org/details/${encodeURIComponent(names[0])}?tab=collection&query=${encodeURIComponent(original)}&sin=TXT`;
+    return `https://archive.org/details/${encodeURIComponent(names[0])}?tab=collection&query=${encodeURIComponent(original)}&sin=TXT${yearParam}`;
   }
-  return `https://archive.org/search?query=${encodeURIComponent(`${original} ${pub.name}`)}`;
+  return `https://archive.org/search?query=${encodeURIComponent(`${original} ${pub.name}`)}${yearParam}`;
 }
 
 const CATALOG_PAGE = 48;
@@ -963,7 +1104,7 @@ async function catalogFallback(
         pubSlug: slug,
       });
     }
-    const archiveLink = archiveFallbackLink(pub, q);
+    const archiveLink = archiveFallbackLink(pub, q, year);
     const result: IssueResult = {
       ok: true,
       total,
@@ -1001,15 +1142,9 @@ export async function searchFichaNotes(input: {
   if (!clause) return { ok: false, message: "Escribí una palabra de al menos dos letras." };
   if (!getPublication(input.slug)) return { ok: false, message: "Esa publicación no está en el mostrador." };
   const live = await liveNotes(input.slug, clause, input.year, input.page, input.sort);
-  // A partial first page (only 10 hits because Archive.org refused 50) is kept
-  // aside: first try the be-api fallback, which can return the full page.
-  const partial =
-    live && live.ok && Math.max(1, Math.floor(input.page || 1)) === 1 && live.items.length <= LIVE_SMALL_PAGE && live.total > live.items.length
-      ? live
-      : null;
-  if (live && !partial) return live;
+  if (live) return live;
   try {
-    const rows = await loadRows(input.slug, clause);
+    const rows = await loadRows(input.slug, clause, input.year);
     const ordered = orderRows(rows, input.year, input.sort);
     const slice = slicePage(ordered, input.page, SORTED_PAGE);
     let items = await withPrintedDates(slice.items.map((row) => row.issue));
@@ -1025,7 +1160,6 @@ export async function searchFichaNotes(input: {
       items,
     };
   } catch {
-    if (partial) return partial;
     const fallback = await catalogFallback(input.slug, clause, input.q, input.year, input.page, input.sort);
     if (fallback) return fallback;
     return { ok: false, message: "El índice de texto no respondió. Probá de nuevo en un momento." };
