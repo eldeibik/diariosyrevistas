@@ -1,10 +1,11 @@
 import { createFileRoute, Link, stripSearchParams, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AhiraCard } from "@/components/ahira-card";
 import { AmericaLeeCard } from "@/components/americalee-card";
 import { IaiCard } from "@/components/iai-card";
 import { IssueBrowser } from "@/components/issue-browser";
-import { useWordSource, WordSource } from "@/components/word-source";
+import { NoteRow } from "@/components/issue-browser";
+import { useWordSource } from "@/components/word-source";
 import { PubCard } from "@/components/pub-card";
 import { raceIaiSearch } from "@/components/iai-hits";
 import { TopBar } from "@/components/top-bar";
@@ -17,7 +18,7 @@ import { searchKiosk } from "@/lib/kiosk.functions";
 import { buscarAhira } from "@/lib/ahira.functions";
 import { buscarAmericalee, type AleLine } from "@/lib/americalee.functions";
 import { buscarDiarios, buscarRevistasArchive } from "@/lib/press.functions";
-import { compareByOrder, readOrder, readPage, readYear, type Issue, type IssueResult, type PubFacet, type ResultOrder } from "@/lib/archive";
+import { compareByOrder, readOrder, readPage, readYear, searchParts, type Issue, type IssueResult, type PubFacet, type ResultOrder } from "@/lib/archive";
 import { slicePage } from "@/lib/sorted-fts";
 import { pageMeta } from "@/lib/seo";
 import type { IaiHit } from "@/lib/iai-search";
@@ -172,8 +173,9 @@ function SearchPage() {
   const wantAhira = notes && (!search.pub || search.pub.startsWith("ahira:"));
   const wantIai = notes && (!search.pub || search.pub.startsWith("iai:"));
   const wantAmericalee = notes && (!search.pub || search.pub.startsWith("americalee:"));
-  const queryKey = `${search.q}|${search.year}|${search.until}|${search.pub}|${search.sort}|${search.page}`;
-  const pressInput = { q: search.q, year: search.year, until: search.until, page: search.page, sort: search.sort };
+  // Word results are a preview (no pagination), so always ask for the first page.
+  const queryKey = `${search.q}|${search.year}|${search.until}|${search.pub}|${search.sort}|1`;
+  const pressInput = { q: search.q, year: search.year, until: search.until, page: 1, sort: search.sort };
   const diarios = useWordSource("diarios", queryKey, wantDiarios, (fresh) =>
     callSource(() =>
       buscarDiarios({
@@ -217,7 +219,7 @@ function SearchPage() {
         search.sort === "oldest" || search.sort === "newest" || search.sort === "type"
           ? [...items].sort(compareByOrder(search.sort))
           : items;
-      const slice = slicePage(ordered, search.page);
+      const slice = slicePage(ordered, 1);
       return {
         ok: true,
         at: Date.now(),
@@ -244,7 +246,7 @@ function SearchPage() {
         search.sort === "oldest" || search.sort === "newest" || search.sort === "type"
           ? [...items].sort(compareByOrder(search.sort))
           : items;
-      const slice = slicePage(ordered, search.page);
+      const slice = slicePage(ordered, 1);
       return {
         ok: true,
         at: Date.now(),
@@ -357,7 +359,76 @@ function SearchPage() {
     }
   };
   const linkFor = (issue: Issue) => wordHref(issue, search.q, search.year) || issue.href || "#";
+
   const sortItems = (items: Issue[]) => (search.sort ? [...items].sort(compareByOrder(search.sort)) : items);
+  const showRevistas = wantRevistas || wantAhira || wantIai || wantAmericalee;
+
+  const diariosItems = sortItems(diarios.result?.items ?? []).slice(0, DIARIOS_PREVIEW);
+  const diariosView = sectionView(
+    [{ enabled: wantDiarios, phase: diarios.phase, result: diarios.result, retry: () => diarios.retry() }],
+    diariosItems,
+  );
+
+  const revistaParts = [
+    { enabled: wantRevistas, phase: revistas.phase, result: revistas.result, retry: () => revistas.retry() },
+    { enabled: wantAhira, phase: ahira.phase, result: ahira.result, retry: () => ahira.retry() },
+    { enabled: wantIai, phase: iai.phase, result: iai.result, retry: () => iai.retry() },
+    { enabled: wantAmericalee, phase: americalee.phase, result: americalee.result, retry: () => americalee.retry() },
+  ];
+  const revistasAll = sortItems(
+    dedupeIssues([
+      ...(wantRevistas ? (revistas.result?.items ?? []) : []),
+      ...(wantAhira ? (ahira.result?.items ?? []) : []),
+      ...(wantIai ? (iai.result?.items ?? []) : []),
+      ...(wantAmericalee ? (americalee.result?.items ?? []) : []),
+    ]),
+  );
+  const revistasView = sectionView(revistaParts, revistasAll.slice(0, REVISTAS_PREVIEW));
+
+  const diariosPills = wantDiarios
+    ? (diarios.result?.facets ?? []).map((facet) => ({ id: facet.id, name: facet.name, count: facet.count }))
+    : [];
+  const revistasPills = showRevistas
+    ? [
+        ...(wantRevistas ? (revistas.result?.facets ?? []) : []),
+        ...(wantAhira ? (ahira.result?.facets ?? []) : []),
+        ...iaiFacets,
+        ...aleFacets,
+      ].map((facet) => ({ id: facet.id, name: facet.name, count: facet.count }))
+    : [];
+
+  const diariosLinks: { href: string; label: string }[] = [];
+  if (chosenPub?.tags.includes("diarios")) {
+    diariosLinks.push({
+      href: pubSearchHref(chosenPub.slug, search.q, search.year),
+      label: "Ver todos en " + chosenPub.name,
+    });
+  } else {
+    for (const group of groupByPub(diarios.result?.items ?? [])) {
+      diariosLinks.push({
+        href: pubSearchHref(group.id, search.q, search.year),
+        label: "Ver todos en " + group.name,
+      });
+    }
+  }
+  if (!chosenPub && diariosView.total > diariosView.items.length) {
+    diariosLinks.push({
+      href: archiveDiariosHref(search.q, search.year, search.until),
+      label: "Abrir todos los diarios en Archive.org",
+    });
+  }
+
+  const revistasLinks: { href: string; label: string }[] = [];
+  if (search.pub && !chosenPub?.tags.includes("diarios")) {
+    revistasLinks.push({
+      href: pubSearchHref(search.pub, search.q, search.year),
+      label: "Ver todos en " + (chosen || search.pub),
+    });
+  } else if (revistasView.total > revistasView.items.length || revistasGroupsNeedLinks(revistasAll)) {
+    for (const group of groupByPub(revistasAll).slice(0, 8)) {
+      revistasLinks.push({ href: pubSearchHref(group.id, search.q, search.year), label: "Ver todos en " + group.name });
+    }
+  }
 
   return (
     <div className="min-h-screen">
@@ -534,71 +605,34 @@ function SearchPage() {
                 ) : null}
               </div>
             ) : null}
-            {notes && (facets.length || iaiFacets.length || aleFacets.length) ? (
+            {notes && (diariosPills.length || revistasPills.length) ? (
               <div className="mt-6">
                 <p className="text-xs tracking-widest text-muted uppercase">Aparece en</p>
                 <div className="mt-2 flex max-h-52 flex-wrap gap-2 overflow-y-auto">
                   <FilterChip active={!search.pub} label="Todas" onClick={() => go({ pub: "" })} />
-                  {facets.map((facet) => (
-                    <FilterChip
+                  {[...diariosPills, ...revistasPills].map((facet) => (
+                    <a
                       key={facet.id}
-                      active={search.pub === facet.id}
-                      label={`${facet.name} ${formatCount(facet.count)}`}
-                      onClick={() => {
-                        if (facet.id.startsWith("ahira:")) {
-                          void navigate({
-                            to: "/ahira/$slug",
-                            params: { slug: facet.id.slice("ahira:".length) },
-                            search: { q: search.q, year: search.year, page: 1, item: "" },
-                          });
-                          return;
-                        }
-                        void navigate({
-                          to: "/p/$slug",
-                          params: { slug: facet.id },
-                          search: { q: "", nota: search.q, year: search.year, page: 1, sort: "", item: "" },
-                        });
-                      }}
-                    />
-                  ))}
-                  {iaiFacets.map((facet) => (
-                    <FilterChip
-                      key={facet.id}
-                      active={search.pub === facet.id}
-                      label={`${facet.name} ${formatCount(facet.count)}`}
-                      onClick={() => {
-                        void navigate({
-                          to: "/iai/$slug",
-                          params: { slug: facet.id.slice("iai:".length) },
-                          search: { q: search.q },
-                        });
-                      }}
-                    />
-                  ))}
-                  {aleFacets.map((facet) => (
-                    <FilterChip
-                      key={facet.id}
-                      active={search.pub === facet.id}
-                      label={`${facet.name} ${formatCount(facet.count)}`}
-                      onClick={() => {
-                        void navigate({
-                          to: "/americalee/$slug",
-                          params: { slug: facet.id.slice("americalee:".length) },
-                          search: { q: search.q },
-                        });
-                      }}
-                    />
+                      href={pubSearchHref(facet.id, search.q, search.year)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={"Abrir " + facet.name + " en otra pestaña"}
+                      className="inline-flex min-h-11 max-w-full items-center border border-rule px-2 text-left text-sm leading-snug break-words whitespace-normal text-muted transition-transform duration-150 ease-out hover:border-ink hover:text-ink active:scale-[0.96]"
+                    >
+                      {facet.name} {formatCount(facet.count)}
+                      <span aria-hidden="true" className="ml-1">↗</span>
+                    </a>
                   ))}
                 </div>
                 <p className="mt-2 max-w-xl text-sm text-muted">
-                  El número es cuántos ejemplares traen esa palabra. En Ahira mira el sumario y el texto. En AméricaLee, las líneas del sumario. En Archive.org, la colección entera.
+                  El número indica en cuántos ejemplares de cada publicación aparece. Tocá una para abrirla en otra pestaña.
                 </p>
               </div>
             ) : null}
             {aside ? <p className="mt-3 max-w-xl text-sm text-muted">{aside}</p> : null}
             {archiveDown ? (
               <div className="mt-4 max-w-xl text-sm text-ink">
-                <p>Archive.org está caído o muy lento ahora; Ahira, IAI y AméricaLee siguen funcionando.</p>
+                <p>Archive.org está caído o muy lento ahora; el resto de las revistas sigue funcionando.</p>
                 <div className="mt-2 flex gap-3">
                   <button
                     type="button"
@@ -611,9 +645,9 @@ function SearchPage() {
                     Reintentar
                   </button>
                   <a
-                    href={`https://archive.org/search?query=${encodeURIComponent(search.q)}`}
+                    href={"https://archive.org/search?query=" + encodeURIComponent(search.q)}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="inline-flex min-h-11 items-center px-3 text-sm underline"
                   >
                     Buscar en archive.org
@@ -622,91 +656,82 @@ function SearchPage() {
               </div>
             ) : null}
             {wantDiarios ? (
-              <WordSource
+              <ResultSection
                 label="Diarios"
-                phase={diarios.phase}
-                total={diarios.result?.total ?? 0}
-                items={sortItems(diarios.result?.items ?? [])}
-                staleAt={diarios.result?.stale ? diarios.result.at : undefined}
-                note={diarios.result?.stale ? savedNote(diarios.result.at) : undefined}
-                page={diarios.result?.page}
-                pages={diarios.result?.pages}
-                onPage={(page) => go({ page })}
-                onRetry={() => diarios.retry()}
+                phase={diariosView.phase}
+                total={diariosView.total}
+                items={diariosView.items}
+                pendingText={diariosView.pendingText}
+                note={diariosView.note}
+                onRetry={diariosView.onRetry}
                 showPub={!search.pub}
                 showType={search.sort === "type"}
                 linkFor={linkFor}
                 onOpen={openHit}
-              />
+              >
+                {diariosLinks.length ? (
+                  <div className="mt-4 border border-rule bg-sheet p-3">
+                    <p className="text-sm text-ink">
+                      {chosenPub
+                        ? "Acá ves solo una muestra. Abrí " + chosenPub.name + " en otra pestaña para ver todos los resultados."
+                        : diariosView.total > diariosView.items.length
+                          ? "Acá ves solo los primeros resultados. Abrí cada diario en otra pestaña o ventana para ver todos sus resultados."
+                          : "Para ver todos los resultados de un diario, abrilo en otra pestaña."}
+                    </p>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {diariosLinks.map((link) => (
+                        <a
+                          key={link.href + link.label}
+                          href={link.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex min-h-11 items-center border border-ink px-3 text-sm text-ink transition-transform duration-150 ease-out hover:bg-ink hover:text-paper active:scale-[0.96]"
+                        >
+                          {link.label} <span aria-hidden="true" className="ml-1">↗</span>
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </ResultSection>
             ) : null}
-            {wantRevistas ? (
-              <WordSource
+            {showRevistas ? (
+              <ResultSection
                 label="Revistas"
-                phase={revistas.phase}
-                total={revistas.result?.total ?? 0}
-                items={sortItems(revistas.result?.items ?? [])}
-                staleAt={revistas.result?.stale ? revistas.result.at : undefined}
-                note={revistas.result?.stale ? savedNote(revistas.result.at) : undefined}
-                page={revistas.result?.page}
-                pages={revistas.result?.pages}
-                onPage={(page) => go({ page })}
-                onRetry={() => revistas.retry()}
+                phase={revistasView.phase}
+                total={revistasView.total}
+                items={revistasView.items}
+                pendingText={revistasView.pendingText}
+                note={revistasView.note}
+                onRetry={revistasView.onRetry}
                 showPub={!search.pub}
                 showType={search.sort === "type"}
                 linkFor={linkFor}
                 onOpen={openHit}
-              />
-            ) : null}
-            {wantAhira ? (
-              <WordSource
-                label="Ahira"
-                phase={ahira.phase}
-                total={ahira.result?.total ?? 0}
-                items={sortItems(ahira.result?.items ?? [])}
-                staleAt={ahira.result?.stale ? ahira.result.at : undefined}
-                page={ahira.result?.page}
-                pages={ahira.result?.pages}
-                onPage={(page) => go({ page })}
-                onRetry={() => ahira.retry()}
-                showPub={!search.pub}
-                showType={search.sort === "type"}
-                linkFor={linkFor}
-                onOpen={openHit}
-              />
-            ) : null}
-            {wantIai ? (
-              <WordSource
-                label="IAI"
-                phase={iai.phase}
-                total={iai.result?.total ?? 0}
-                items={sortItems(iai.result?.items ?? [])}
-                staleAt={iai.result?.stale ? iai.result.at : undefined}
-                page={iai.result?.page}
-                pages={iai.result?.pages}
-                onPage={(page) => go({ page })}
-                onRetry={() => iai.retry()}
-                showPub={!search.pub}
-                showType={search.sort === "type"}
-                linkFor={linkFor}
-                onOpen={openHit}
-              />
-            ) : null}
-            {wantAmericalee ? (
-              <WordSource
-                label="AméricaLee (CeDInCI)"
-                phase={americalee.phase}
-                total={americalee.result?.total ?? 0}
-                items={sortItems(americalee.result?.items ?? [])}
-                staleAt={americalee.result?.stale ? americalee.result.at : undefined}
-                page={americalee.result?.page}
-                pages={americalee.result?.pages}
-                onPage={(page) => go({ page })}
-                onRetry={() => americalee.retry()}
-                showPub={!search.pub}
-                showType={search.sort === "type"}
-                linkFor={linkFor}
-                onOpen={openHit}
-              />
+              >
+                {revistasLinks.length ? (
+                  <div className="mt-4 border border-rule bg-sheet p-3">
+                    <p className="text-sm text-ink">
+                      {revistasView.total > revistasView.items.length
+                        ? "Acá ves solo una parte de los resultados. Abrí cada revista en otra pestaña para verlos todos."
+                        : "Para ver todos los resultados de una revista, abrila en otra pestaña."}
+                    </p>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {revistasLinks.map((link) => (
+                        <a
+                          key={link.href + link.label}
+                          href={link.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex min-h-11 items-center border border-ink px-3 text-sm text-ink transition-transform duration-150 ease-out hover:bg-ink hover:text-paper active:scale-[0.96]"
+                        >
+                          {link.label} <span aria-hidden="true" className="ml-1">↗</span>
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </ResultSection>
             ) : null}
             {!notes && browseState === "loading" ? <p className="mt-6 text-sm text-muted">Buscando…</p> : null}
             {!notes && browse ? (
@@ -729,6 +754,172 @@ function SearchPage() {
         )}
       </main>
     </div>
+  );
+}
+
+
+const DIARIOS_PREVIEW = 8;
+const REVISTAS_PREVIEW = 24;
+
+type SourcePart = {
+  enabled: boolean;
+  phase: "loading" | "empty" | "fail" | "ready";
+  result: { total: number; items: Issue[]; stale?: boolean; at: number; aside?: string } | null;
+  retry: () => void;
+};
+
+function sectionView(parts: SourcePart[], items: Issue[]) {
+  const active = parts.filter((part) => part.enabled);
+  const loading = active.some((part) => part.phase === "loading");
+  const failed = active.filter((part) => part.phase === "fail" || part.result?.stale);
+  const total = active.reduce((sum, part) => sum + (part.result?.total ?? 0), 0);
+  let phase: "loading" | "empty" | "fail" | "ready";
+  if (items.length || total > 0) phase = "ready";
+  else if (loading) phase = "loading";
+  else if (active.length && failed.length === active.length) phase = "fail";
+  else phase = "empty";
+  const stale = active.find((part) => part.result?.stale);
+  return {
+    phase,
+    total: Math.max(total, items.length),
+    items,
+    pendingText: loading ? (phase === "ready" ? "Siguen llegando resultados…" : "Buscando…") : undefined,
+    note: stale?.result ? savedNote(stale.result.at) : undefined,
+    onRetry: () => {
+      for (const part of active) part.retry();
+    },
+  };
+}
+
+function dedupeIssues(items: Issue[]): Issue[] {
+  const seen = new Set<string>();
+  const out: Issue[] = [];
+  for (const item of items) {
+    const key = item.id + ":" + (item.page ?? "") + ":" + item.title;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+function groupByPub(items: Issue[]): { id: string; name: string; count: number }[] {
+  const groups = new Map<string, { id: string; name: string; count: number }>();
+  for (const item of items) {
+    const id = item.pubSlug || "";
+    if (!id) continue;
+    const current = groups.get(id);
+    if (current) current.count += 1;
+    else groups.set(id, { id, name: item.pubName || id, count: 1 });
+  }
+  return [...groups.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, "es"));
+}
+
+function revistasGroupsNeedLinks(items: Issue[]): boolean {
+  return groupByPub(items).length > 0;
+}
+
+function pubSearchHref(id: string, q: string, year: string): string {
+  const word = q.trim();
+  if (id.startsWith("ahira:")) {
+    const params = new URLSearchParams({ q: word, page: "1" });
+    if (year) params.set("year", year);
+    return "/ahira/" + id.slice("ahira:".length) + "?" + params;
+  }
+  if (id.startsWith("iai:")) {
+    const params = new URLSearchParams();
+    if (word.length >= 2) params.set("q", word);
+    const query = params.toString();
+    return "/iai/" + id.slice("iai:".length) + (query ? "?" + query : "");
+  }
+  if (id.startsWith("americalee:")) {
+    const params = new URLSearchParams();
+    if (word.length >= 2) params.set("q", word);
+    const query = params.toString();
+    return "/americalee/" + id.slice("americalee:".length) + (query ? "?" + query : "");
+  }
+  const params = new URLSearchParams({ nota: word, page: "1" });
+  if (year) params.set("year", year);
+  return "/p/" + id + "?" + params;
+}
+
+function archiveDiariosHref(q: string, year: string, until: string): string {
+  const cols = [
+    ...new Set(publications.filter((pub) => pub.tags.includes("diarios")).flatMap((pub) => pub.collections)),
+  ];
+  const { phrases, words } = searchParts(q);
+  const text = [...phrases.map((phrase) => '"' + phrase + '"'), ...words].join(" AND ");
+  const colClause = cols.length ? "(" + cols.map((c) => "collection:" + c).join(" OR ") + ")" : "";
+  let query = [colClause, text].filter(Boolean).join(" AND ");
+  const span =
+    year && until && year !== until ? "year:[" + year + " TO " + until + "]" : year || until ? "year:" + (year || until) : "";
+  if (span) query += " AND " + span;
+  return "https://archive.org/search?query=" + encodeURIComponent(query) + "&sin=TXT";
+}
+
+function ResultSection({
+  label,
+  phase,
+  total,
+  items,
+  pendingText,
+  note,
+  onRetry,
+  showPub,
+  showType,
+  linkFor,
+  onOpen,
+  children,
+}: {
+  label: string;
+  phase: "loading" | "empty" | "fail" | "ready";
+  total: number;
+  items: Issue[];
+  pendingText?: string;
+  note?: string;
+  onRetry: () => void;
+  showPub?: boolean;
+  showType?: boolean;
+  linkFor: (issue: Issue) => string;
+  onOpen: (id: string) => void;
+  children?: ReactNode;
+}) {
+  const state =
+    phase === "loading"
+      ? "Buscando…"
+      : phase === "fail"
+        ? "No respondió"
+        : phase === "empty"
+          ? "No encontré esa palabra"
+          : total === 1
+            ? "1 coincidencia"
+            : formatCount(total) + " coincidencias";
+  return (
+    <section className="mt-8">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-ink pb-1">
+        <h2 className="nameplate text-3xl">{label}</h2>
+        <p className="text-sm text-muted">
+          {state}
+          {pendingText && phase === "ready" ? " · " + pendingText : ""}
+        </p>
+        {phase === "fail" || note ? (
+          <button type="button" onClick={onRetry} className="min-h-11 border border-ink px-3 text-sm text-ink">
+            Reintentar
+          </button>
+        ) : null}
+      </div>
+      {note ? <p className="mt-2 max-w-xl text-sm text-muted">{note}</p> : null}
+      {items.length ? (
+        <ul className="mt-3 flex flex-col gap-3">
+          {items.map((issue) => (
+            <li key={issue.id + ":" + (issue.page ?? "") + ":" + issue.title}>
+              <NoteRow issue={issue} showPub={showPub} showType={showType} href={linkFor(issue)} onOpen={onOpen} />
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {children}
+    </section>
   );
 }
 

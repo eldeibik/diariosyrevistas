@@ -96,9 +96,15 @@ type RawHit = {
     identifier?: string | string[];
     title?: string | string[];
     collection?: string[] | string;
-    page_num?: number | number[];
+    page_num?: unknown;
     publicdate?: string | string[];
     date?: string | string[];
+    // be-api.us.archive.org (the fallback when page_production answers 502)
+    // prefixes the metadata fields with meta_ and nests page_num as [[n]].
+    meta_title?: string | string[];
+    meta_collection?: string[] | string;
+    meta_date?: string | string[];
+    meta_publicdate?: string | string[];
     __href__?: string;
     filename?: string;
   };
@@ -151,7 +157,7 @@ async function getScopedFts(kind: Kind, q: string, year: string, page: number): 
   const cols = KIND_COLLECTIONS[kind];
   const userQuery = scopedFtsQuery(q, cols, year);
   if (!userQuery) return { total: 0, hits: [] };
-  const key = `scoped2|${kind}|${userQuery}|${page}`;
+  const key = `scoped3|${kind}|${userQuery}|${page}`;
   const hit = rawCache.get(key);
   if (hit) {
     const ttl = hit.data ? CACHE_TTL : NEGATIVE_TTL;
@@ -269,8 +275,24 @@ function excerptOf(highlight: string[] | string | undefined): string | undefined
   return text.length > 320 ? text.slice(0, 320) + "…" : text;
 }
 
+function collectionsOf(fields: RawHit["fields"]): string[] {
+  const direct = listOf(fields?.collection);
+  return direct.length ? direct : listOf(fields?.meta_collection);
+}
+
+function pageOf(value: unknown): number | undefined {
+  const found: number[] = [];
+  const walk = (current: unknown) => {
+    if (typeof current === "number" && Number.isFinite(current)) found.push(current);
+    else if (Array.isArray(current)) current.forEach(walk);
+  };
+  walk(value);
+  const page = found.find((item) => item >= 0);
+  return page == null ? undefined : Math.floor(page);
+}
+
 function dateOf(fields: RawHit["fields"]): string | undefined {
-  const raw = strOf(fields?.date) || strOf(fields?.publicdate);
+  const raw = strOf(fields?.date) || strOf(fields?.meta_date) || strOf(fields?.publicdate) || strOf(fields?.meta_publicdate);
   const iso = /^(\d{4}-\d{2}-\d{2})/.exec(raw)?.[1];
   if (iso) return iso;
   const id = strOf(fields?.identifier);
@@ -282,15 +304,13 @@ function dateOf(fields: RawHit["fields"]): string | undefined {
 function rowToIssue(hit: RawHit, pub: Publication): Issue {
   const fields = hit.fields || {};
   const id = strOf(fields.identifier) || String(hit._id || "").split("|")[0];
-  const rawPage = Array.isArray(fields.page_num) ? fields.page_num[0] : fields.page_num;
-  const page = typeof rawPage === "number" && Number.isFinite(rawPage) ? Math.floor(rawPage) : undefined;
   return {
     id,
-    title: strOf(fields.title) || id,
+    title: strOf(fields.title) || strOf(fields.meta_title) || id,
     date: dateOf(fields),
-    collections: listOf(fields.collection),
+    collections: collectionsOf(fields),
     excerpt: excerptOf(hit.highlight?.text),
-    page,
+    page: pageOf(fields.page_num),
     href: fields.__href__ ? `https://archive.org${fields.__href__}` : undefined,
     pubName: pub.name,
     pubSlug: pub.slug,
@@ -312,12 +332,12 @@ async function searchFts(
     const fields = hit.fields;
     const id = strOf(fields?.identifier) || String(hit._id || "").split("|")[0];
     if (!id) continue;
-    const cols = listOf(fields?.collection);
+    const cols = collectionsOf(fields);
     const pub = matchPub(id, cols);
     if (!pub) continue;
     if (kindOf(pub) !== kind) continue;
     if (scope && pub.slug !== scope) continue;
-    const rawPage = Array.isArray(fields?.page_num) ? fields.page_num[0] : fields?.page_num;
+    const rawPage = pageOf(fields?.page_num);
     const key = `${id}:${rawPage ?? ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -432,7 +452,7 @@ async function searchArchiveUncached(
     };
   }
 
-  const key = `v2|${q}|${kind}|${scope}|${year}|${page}|fts`;
+  const key = `v3|${q}|${kind}|${scope}|${year}|${page}|fts`;
   const cached = await getFilteredAny(key);
   if (cached) return cached;
   const fts = await searchFts(q, kind, scope, year, page);
@@ -440,7 +460,7 @@ async function searchArchiveUncached(
     rememberFiltered(key, fts);
     return fts;
   }
-  const metaKey = `v2|${q}|${kind}|${scope}|${year}|${page}|meta`;
+  const metaKey = `v3|${q}|${kind}|${scope}|${year}|${page}|meta`;
   const metaCached = await getFilteredAny(metaKey);
   if (metaCached) return metaCached;
   const meta = await searchMeta(q, kind, scope, year, page);
