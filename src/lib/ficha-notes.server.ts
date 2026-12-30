@@ -307,6 +307,16 @@ function collectionQuery(clause: string, names: string[], year = ""): string {
   return parts.join(" AND ");
 }
 
+// Publications added from juan_maria's Archive.org uploads: title clauses that
+// match their items in the full-text index.
+const TITLE_SCOPES: Record<string, string> = {
+  "mecanica-popular": 'title:"Mecanica Popular"',
+  selecciones: 'title:"Selecciones"',
+  "que-sucedio": 'title:"Que Sucedio"',
+  "humor-registrado": '(title:"Humor N" OR title:"Humor Registrado")',
+  dartagnan: "identifier:dartagnann200novelas",
+};
+
 async function queriesFor(slug: string, clause: string, year = ""): Promise<"down" | { allow: Set<string>; queries: string[] }> {
   const pub = getPublication(slug);
   if (!pub) return "down";
@@ -334,6 +344,17 @@ async function queriesFor(slug: string, clause: string, year = ""): Promise<"dow
     const wrapped = text.includes(" ") ? `(${text})` : text;
     const yq = yearQuery(year).trim();
     const query = `${wrapped} AND (title:"Gente N" OR identifier:revista-gente-872)${yq ? ` AND ${yq}` : ""}`;
+    return { allow: new Set(listed ?? []), queries: [query] };
+  }
+  const titleScope = TITLE_SCOPES[slug];
+  if (titleScope) {
+    // Like Gente: scope by title in the full-text index (robust for every item)
+    // and keep only the identifiers that belong to the publication.
+    const listed = await identifiersFor(pub.query);
+    const text = ftsTextClause(clause) || clause;
+    const wrapped = text.includes(" ") ? "(" + text + ")" : text;
+    const yq = yearQuery(year).trim();
+    const query = wrapped + " AND " + titleScope + (yq ? " AND " + yq : "");
     return { allow: new Set(listed ?? []), queries: [query] };
   }
   const listed = await identifiersFor(pub.query);

@@ -36,6 +36,9 @@ const matchers: Matcher[] = publications.map((pub) => {
     else if (raw.endsWith("*")) idPrefixes.push(clean);
     else idExact.add(clean);
   }
+  if (pub.slug === "humor-registrado") {
+    for (const early of ["humor-n-1-junio-1978", "humor-n-2-julio-1978", "humor-n-3-agosto-1978", "humor-n-4-septiembre-1978", "humor-n-5-octubre-1978", "humor-n-6-noviembre-1978"]) idExact.add(early);
+  }
   if (pub.slug === "gente") {
     idPrefixes.push("genten", "gente-n-");
     idExact.add("revista-gente-872");
@@ -69,6 +72,7 @@ function matchPub(identifier: string, collections: string[]): Publication | null
   const id = identifier.toLowerCase();
   // Italian magazine "Gente", not the Argentine Revista Gente.
   if (GENTE_EXCLUDED.has(id)) return null;
+  if (JUANMARIA_EXCLUDED.has(id)) return null;
   for (const m of matchers) {
     if (collections.some((c) => m.collections.has(c))) return m.pub;
   }
@@ -88,7 +92,19 @@ function ftsTextClause(raw: string): string {
 }
 
 // Revistas that are not a whole Archive.org collection (Gente is found by title).
-const REVISTAS_EXTRA_SCOPE = ['title:"Gente N"', "identifier:revista-gente-872"];
+const REVISTAS_EXTRA_SCOPE = [
+  'title:"Gente N"',
+  "identifier:revista-gente-872",
+  // Revistas uploaded by juan_maria that are not a whole Archive.org collection.
+  'title:"Mecanica Popular"',
+  'title:"Selecciones"',
+  'title:"Que Sucedio"',
+  'title:"Humor N"',
+  'title:"Humor Registrado"',
+  "identifier:dartagnann200novelas",
+];
+// Items whose identifier starts like a new publication but belong elsewhere.
+const JUANMARIA_EXCLUDED = new Set(["humornegron2suplementosatiricon", "humornachnoten0000vari", "humornonhumornon0000susa"]);
 const GENTE_EXCLUDED = new Set(["gente-n.-38-18-09-1981", "gente-n.-47-02-12-1983"]);
 
 function scopedFtsQuery(q: string, cols: string[], year: string, kind?: Kind): string {
