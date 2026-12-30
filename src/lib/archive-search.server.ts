@@ -115,10 +115,40 @@ const REVISTAS_EXTRA_SCOPE = [
   'title:"Revista de Arquitectura"',
   'title:"Anales de la Sociedad Científica Argentina"',
   'title:"Bandera Roja"',
+  // Batch B
+  "(collection:expresoimaginario OR title:\"Expreso Imaginario\")",
+  "collection:faithmagazines AND title:\"Esquiu\"",
+  "collection:videogamemagazines AND title:\"Club Nintendo\"",
+  "collection:taxonomyarchive AND title:\"Entomologica\"",
+  "title:\"Mensajero de la Luna\"",
+  "title:\"Crono Digital\"",
+  "collection:mensmagazines_post70s AND title:\"Playboy Argentina\"",
+  "title:\"Corsa\"",
+  "title:\"Irrompibles\"",
+  "title:\"Replay\"",
+  "collection:videogamemagazines AND title:\"PC Juegos\"",
+  "title:\"Magic Kids\"",
+  "title:\"Revista Somos\"",
+  "title:\"Jardin Zoologico\"",
+  "title:\"Parabrisas\"",
+  "title:\"Todo es Historia\"",
+  "title:\"Aeroespacio\"",
+  "title:\"Pelo\"",
+  "title:\"Autohistoria\"",
+  "title:\"Pronto\"",
+  "title:\"Belgranianos\"",
+  "title:\"Habitacion Popular\"",
+  "title:\"PB Argentina\"",
+  "title:\"Hijitus\"",
 ];
 const DIARIOS_EXTRA_SCOPE = [
   '(title:"El Porteño" AND collection:alanjas-newspaper-collections)',
   '(collection:anarquis-molatino AND title:"La Protesta")',
+  // Batch B
+  "title:\"La Discusion\"",
+  "(collection:lo-nuevo-en-tecnologia-ciencia-y-salud-user-uploads OR title:\"Lo nuevo en\" OR title:\"Ciencia y Tecnica\")",
+  "title:\"El Territorio\"",
+  "title:\"La Accion\"",
 ];
 // Items whose identifier starts like a new publication but belong elsewhere.
 const JUANMARIA_EXCLUDED = new Set(["humornegron2suplementosatiricon", "humornachnoten0000vari", "humornonhumornon0000susa"]);
