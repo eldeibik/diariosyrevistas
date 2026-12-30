@@ -310,6 +310,7 @@ function collectionQuery(clause: string, names: string[], year = ""): string {
 // Publications added from juan_maria's Archive.org uploads: title clauses that
 // match their items in the full-text index.
 const TITLE_SCOPES: Record<string, string> = {
+  "drean-commodore": "(collection:drean-commodore-magazine OR title:\"Drean Commodore 02\" OR title:\"Drean Commodore 03\" OR title:\"Drean Commodore 06\" OR title:\"Drean Commodore 08\" OR title:\"Drean Commodore 09\" OR title:\"Drean Commodore 11\")",
   "mecanica-popular": 'title:"Mecanica Popular"',
   selecciones: 'title:"Selecciones"',
   "que-sucedio": 'title:"Que Sucedio"',
@@ -366,7 +367,7 @@ const TITLE_SCOPES: Record<string, string> = {
   "mundo-peronista": "title:\"Mundo Peronista\"",
   "sport": "title:\"Sport\"",
   "mundo-deportivo": "title:\"Mundo Deportivo\"",
-  "loaded": "collection:videogamemagazines AND title:\"Loaded\"",
+  "loaded": "((collection:videogamemagazines AND title:\"Loaded\") OR title:\"Loaded #99\")",
   "revista-el-club": "title:\"Revista El Club\"",
   "cascabel": "title:\"Cascabel\"",
   "piluso": "title:\"Piluso\"",
@@ -411,6 +412,13 @@ const TITLE_SCOPES: Record<string, string> = {
   "k64": "title:\"K 64\"",
 };
 
+function ocrScopeQuery(slug: string, clause: string, year: string, scope: string): string {
+  const text = ftsTextClause(clause) || clause;
+  const wrapped = text.includes(" ") ? "(" + text + ")" : text;
+  const yq = yearQuery(year).trim();
+  return wrapped + " AND " + scope + (yq ? " AND " + yq : "");
+}
+
 async function queriesFor(slug: string, clause: string, year = ""): Promise<"down" | { allow: Set<string>; queries: string[] }> {
   const pub = getPublication(slug);
   if (!pub) return "down";
@@ -445,6 +453,15 @@ async function queriesFor(slug: string, clause: string, year = ""): Promise<"dow
     // Like Gente: scope by title in the full-text index (robust for every item)
     // and keep only the identifiers that belong to the publication.
     const listed = await identifiersFor(pub.query);
+    // New copies are usable as soon as Archive.org indexes their OCR, even if
+    // the listing of the publication was cached before indexing finished.
+    const ocrCopies: Record<string, string[]> = {"el-territorio":["el-territorio-1962-04-agosto-ocr"],"drean-commodore":["DreanCommodore02-ocr","DreanCommodore06-ocr","DreanCommodore08-ocr"],"loaded":["loaded-99-argentine-video-game-magazine-ocr"]};
+    if (ocrCopies[slug] && listed) {
+      return {
+        allow: new Set([...listed, ...ocrCopies[slug]]),
+        queries: [ocrScopeQuery(slug, clause, year, titleScope)],
+      };
+    }
     const text = ftsTextClause(clause) || clause;
     const wrapped = text.includes(" ") ? "(" + text + ")" : text;
     const yq = yearQuery(year).trim();
@@ -1066,6 +1083,7 @@ async function liveNotes(
   sort: string,
 ): Promise<IssueResult | null> {
   const pub = getPublication(slug);
+  if (slug === "drean-commodore") return null; // Search also the OCR copies outside the original collection.
   const names = collectionNames(pub?.query || "") || (pub?.collections.length ? pub.collections : null);
   if (!pub || !names?.length) return null;
   const safePage = Math.min(200, Math.max(1, Math.floor(page || 1)));
@@ -1191,6 +1209,7 @@ const catalogCache = new Map<string, { at: number; result: IssueResult }>();
 const catalogInflight = new Map<string, Promise<IssueResult | null>>();
 
 function scopeClause(pub: NonNullable<ReturnType<typeof getPublication>>): string {
+  if (pub.slug === "drean-commodore") return "(" + pub.query + ")";
   const names = collectionNames(pub.query || "");
   if (names?.length) {
     const body = names.map((name) => `collection:${name}`).join(" OR ");

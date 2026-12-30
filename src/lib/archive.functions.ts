@@ -165,6 +165,11 @@ function noteParts(scope: string): string[] | { error: string } {
       for (const name of names) terms.push(`collection:${name}`);
       continue;
     }
+    if (pub.slug === "drean-commodore") {
+      terms.push("collection:drean-commodore-magazine");
+      extras.push("(title:\"Drean Commodore 02\" OR title:\"Drean Commodore 03\" OR title:\"Drean Commodore 06\" OR title:\"Drean Commodore 08\" OR title:\"Drean Commodore 09\" OR title:\"Drean Commodore 11\")");
+      continue;
+    }
     if (pub.slug === "gente") {
       // Title-scoped: quoted identifier lists miss most Gente issues in the FTS index.
       extras.push('(title:"Gente N" OR identifier:revista-gente-872)');

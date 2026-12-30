@@ -73,6 +73,8 @@ function matchPub(identifier: string, collections: string[]): Publication | null
   // Italian magazine "Gente", not the Argentine Revista Gente.
   if (GENTE_EXCLUDED.has(id)) return null;
   if (JUANMARIA_EXCLUDED.has(id)) return null;
+  // Original scans replaced on the site by copies uploaded for OCR.
+  if (["el-territorio-1962-04-agosto","dreancommodore02","dreancommodore06","dreancommodore08","loaded-99-argentine-video-game-magazine"].includes(id)) return null;
   if (id.startsWith("gazetaministeria")) {
     const gm = matchers.find((m) => m.pub.slug === "gazeta-ministerial");
     if (gm) return gm.pub;
@@ -97,6 +99,8 @@ function ftsTextClause(raw: string): string {
 
 // Revistas that are not a whole Archive.org collection (Gente is found by title).
 const REVISTAS_EXTRA_SCOPE = [
+  "(collection:drean-commodore-magazine OR title:\"Drean Commodore 02\" OR title:\"Drean Commodore 03\" OR title:\"Drean Commodore 06\" OR title:\"Drean Commodore 08\" OR title:\"Drean Commodore 09\" OR title:\"Drean Commodore 11\")",
+  'title:"Loaded #99"',
   'title:"Gente N"',
   "identifier:revista-gente-872",
   // Revistas uploaded by juan_maria that are not a whole Archive.org collection.
