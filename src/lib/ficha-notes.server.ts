@@ -1333,6 +1333,10 @@ export async function searchFichaNotes(input: {
   const clause = noteClause(input.q);
   if (!clause) return { ok: false, message: "Escribí una palabra de al menos dos letras." };
   if (!getPublication(input.slug)) return { ok: false, message: "Esa publicación no está en el mostrador." };
+  if (input.slug === "pelo") {
+    const { peloNotes } = await import("./pelo.server");
+    return peloNotes({ q: input.q, year: input.year, page: input.page, sort: input.sort });
+  }
   const live = await liveNotes(input.slug, clause, input.year, input.page, input.sort);
   if (live) return live;
   try {

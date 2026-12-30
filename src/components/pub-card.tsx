@@ -23,6 +23,7 @@ export function PubCard({
         <div className="h-16 overflow-hidden border border-rule bg-paper">
           <Cover
             id={pub.cover}
+            src={pub.coverSrc}
             alt=""
             initial={pub.masthead}
             whenVisible={!priority}
@@ -44,6 +45,7 @@ export function PubCard({
       <div className="aspect-video overflow-hidden border border-rule bg-paper sm:aspect-3/4">
         <Cover
           id={pub.cover}
+            src={pub.coverSrc}
           alt={`Tapa de ${pub.name}`}
           initial={pub.masthead}
           priority={priority}

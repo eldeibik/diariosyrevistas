@@ -137,7 +137,7 @@ const REVISTAS_EXTRA_SCOPE = [
   "title:\"Parabrisas\"",
   "title:\"Todo es Historia\"",
   "title:\"Aeroespacio\"",
-  "title:\"Pelo\"",
+  // Pelo ya no viene de Archive.org: sale de revistapelo.com.ar (pelo.server.ts).
   "title:\"Autohistoria\"",
   "title:\"Pronto\"",
   "title:\"Belgranianos\"",

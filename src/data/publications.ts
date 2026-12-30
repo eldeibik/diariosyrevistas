@@ -34,6 +34,8 @@ export type Publication = {
   query: string;
   collections: string[];
   cover: string;
+  /** Tapa propia (no de Archive.org), p. ej. Pelo desde revistapelo.com.ar. */
+  coverSrc?: string;
   section: SectionId;
   tags: Tag[];
   featured?: boolean;
@@ -1131,12 +1133,14 @@ export const publications: Publication[] = [
     from: 1970,
     to: 2001,
     dated: false,
-    editions: 30,
+    editions: 509,
     rhythm: "Revista",
     blurb: "La revista de rock argentino fundada por Daniel Ripoll.",
-    query: "mediatype:texts AND (identifier:pelo-n* OR identifier:pelon*) AND title:\"Pelo\"",
+    note: "Colección completa del Archivo histórico digital de la revista Pelo (Universidad Nacional de Quilmes): revistapelo.com.ar.",
+    query: "identifier:pelo-revistapelo-ninguno",
     collections: [],
-    cover: "pelo-n-11-1971",
+    cover: "",
+    coverSrc: "https://files.revistapelo.com.ar/tapa/001.jpg",
     section: "revistas",
     tags: ["revistas"],
   },

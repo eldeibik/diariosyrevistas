@@ -119,7 +119,9 @@ function PublicationPage() {
         </p>
         {pub.note ? <p className="mt-2 max-w-xl text-sm text-muted">{pub.note}</p> : null}
         <p className="mt-3 max-w-xl text-sm text-muted">
-          La palabra busca dentro de las notas, en el texto que Archive.org leyó. Si ponés un año,
+          {pub.slug === "pelo"
+            ? "La palabra busca dentro de las notas, en el texto leído de los PDF de revistapelo.com.ar. Si ponés un año,"
+            : "La palabra busca dentro de las notas, en el texto que Archive.org leyó. Si ponés un año,"}
           deja solo ese año y después ordena. Sin palabra, el año lista las tapas de ese año.
         </p>
 

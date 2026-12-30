@@ -359,6 +359,10 @@ async function findDjvuSpot(meta: ItemMeta, id: string, query: string, excerpt: 
 }
 
 async function findSpot(id: string, query: string, excerpt: string, pdf = ""): Promise<WordSpot> {
+  if (/^pelo-rp-/.test(id)) {
+    const { peloSpot } = await import("./pelo.server");
+    return peloSpot(id, query, excerpt);
+  }
   const file = bundledFile(pdf);
   if (file) return findFileSpot(file.id, file.stem, query, excerpt);
   try {

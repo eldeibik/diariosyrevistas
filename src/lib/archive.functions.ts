@@ -62,6 +62,11 @@ export const searchIssues = createServerFn({ method: "GET" })
       return graficoIssuePage({ year, text, page, sort });
     }
 
+    if (data.scope === "pelo") {
+      const { peloIssuePage } = await import("./pelo.server");
+      return peloIssuePage({ year, text, page, sort });
+    }
+
     let q = `(${scoped.query}) AND mediatype:texts`;
     if (year) q += ` AND year:${year}`;
     if (text) {
