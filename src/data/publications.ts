@@ -1195,7 +1195,7 @@ export const publications: Publication[] = [
     editions: 54,
     rhythm: "Revista",
     blurb: "Revista argentina para usuarios de computadoras Drean Commodore.",
-    query: "(collection:drean-commodore-magazine OR identifier:DreanCommodore02-ocr OR identifier:DreanCommodore06-ocr OR identifier:DreanCommodore08-ocr OR identifier:DreanCommodore11-ocr) AND -identifier:DreanCommodore02 AND -identifier:DreanCommodore06 AND -identifier:DreanCommodore08 AND -identifier:DreanCommodore11",
+    query: "(collection:drean-commodore-magazine OR identifier:DreanCommodore02-ocr OR identifier:DreanCommodore06-ocr OR identifier:DreanCommodore08-ocr OR identifier:DreanCommodore11-ocr OR identifier:DreanCommodore03-ocr OR identifier:DreanCommodore09-ocr) AND -identifier:DreanCommodore02 AND -identifier:DreanCommodore06 AND -identifier:DreanCommodore08 AND -identifier:DreanCommodore11 AND -identifier:DreanCommodore03 AND -identifier:DreanCommodore09",
     collections: ["drean-commodore-magazine"],
     cover: "DreanCommodore16",
     section: "revistas",
