@@ -35,6 +35,8 @@ type Entry = {
   bytes: number;
 };
 
+let currentPeloVersion = "";
+
 const cache = new Map<string, Entry>();
 const inflight = new Map<string, Promise<Entry | null>>();
 let totalBytes = 0;
@@ -66,7 +68,10 @@ function cacheKey(event: CacheEvent): string {
     .split(",")[0]
     .trim()
     .toLowerCase();
-  return host + "|" + event.url.pathname + event.url.search;
+  let key = host + "|" + event.url.pathname + event.url.search;
+  const path = normalizePath(event.url.pathname);
+  if (path === "/p/pelo" || path === "/buscar") key += "|pelo:" + currentPeloVersion;
+  return key;
 }
 
 function get(key: string): Entry | undefined {
@@ -171,6 +176,11 @@ export default async function pageCache(
 ): Promise<unknown> {
   const method = (event.req?.method ?? "GET").toUpperCase();
   if (!enabled() || method !== "GET" || !cacheablePath(event.url.pathname)) return next();
+  const path = normalizePath(event.url.pathname);
+  if (path === "/p/pelo" || path === "/buscar") {
+    const { peloDataVersion } = await import("../../src/lib/pelo.server");
+    currentPeloVersion = peloDataVersion();
+  }
   const key = cacheKey(event);
   const hit = get(key);
   if (hit) return respond(hit, "HIT");

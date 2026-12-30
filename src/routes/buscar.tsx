@@ -383,7 +383,15 @@ function SearchPage() {
       ...(wantAmericalee ? (americalee.result?.items ?? []) : []),
     ]),
   );
-  const revistasView = sectionView(revistaParts, revistasAll.slice(0, REVISTAS_PREVIEW));
+  const revistasPreview = revistasAll.slice(0, REVISTAS_PREVIEW);
+  // Pelo se agrega al final de la búsqueda global: reservarle lugar en el resumen.
+  if (!search.sort && !search.pub && !revistasPreview.some((issue) => issue.pubSlug === "pelo")) {
+    const pelo = revistasAll.filter((issue) => issue.pubSlug === "pelo").slice(0, 4);
+    if (pelo.length) {
+      revistasPreview.splice(REVISTAS_PREVIEW - pelo.length, pelo.length, ...pelo);
+    }
+  }
+  const revistasView = sectionView(revistaParts, revistasPreview);
 
   const diariosPills = wantDiarios
     ? (diarios.result?.facets ?? []).map((facet) => ({ id: facet.id, name: facet.name, count: facet.count }))
@@ -425,7 +433,11 @@ function SearchPage() {
       label: "Ver todos en " + (chosen || search.pub),
     });
   } else if (revistasView.total > revistasView.items.length || revistasGroupsNeedLinks(revistasAll)) {
-    for (const group of groupByPub(revistasAll).slice(0, 8)) {
+    const groups = groupByPub(revistasAll);
+    const shownGroups = groups.slice(0, 8);
+    const peloGroup = groups.find((group) => group.id === "pelo");
+    if (peloGroup && !shownGroups.includes(peloGroup)) shownGroups.push(peloGroup);
+    for (const group of shownGroups) {
       revistasLinks.push({ href: pubSearchHref(group.id, search.q, search.year), label: "Ver todos en " + group.name });
     }
   }
