@@ -37,9 +37,11 @@ function scopeQuery(scope: string): { query: string } | { error: string } {
 }
 
 function sortField(sort: IssueSort): string {
-  if (sort === "oldest") return "date asc";
-  if (sort === "popular") return "downloads desc";
-  return "date desc";
+  // Tie-breaker: most Gente items have no date, and paging a sort with many
+  // ties is unstable in Archive.org (items repeat or vanish between pages).
+  if (sort === "popular") return "downloads desc, identifier asc";
+  if (sort === "oldest") return "date asc, identifier asc";
+  return "date desc, identifier asc";
 }
 
 export const searchIssues = createServerFn({ method: "GET" })
@@ -161,6 +163,11 @@ function noteParts(scope: string): string[] | { error: string } {
     const names = collectionNames(pub.query);
     if (names) {
       for (const name of names) terms.push(`collection:${name}`);
+      continue;
+    }
+    if (pub.slug === "gente") {
+      // Title-scoped: quoted identifier lists miss most Gente issues in the FTS index.
+      extras.push('(title:"Gente N" OR identifier:revista-gente-872)');
       continue;
     }
     if (/^identifier:[A-Za-z0-9_-]+\*$/.test(pub.query)) {

@@ -36,6 +36,10 @@ const matchers: Matcher[] = publications.map((pub) => {
     else if (raw.endsWith("*")) idPrefixes.push(clean);
     else idExact.add(clean);
   }
+  if (pub.slug === "gente") {
+    idPrefixes.push("genten", "gente-n-");
+    idExact.add("revista-gente-872");
+  }
   if (pub.slug === "el-grafico") {
     idExact.add("result_202611");
     idPrefixes.push("elgrafico", "el-grafico");
@@ -63,6 +67,8 @@ const KIND_COLLECTIONS: Record<Kind, string[]> = {
 
 function matchPub(identifier: string, collections: string[]): Publication | null {
   const id = identifier.toLowerCase();
+  // Italian magazine "Gente", not the Argentine Revista Gente.
+  if (GENTE_EXCLUDED.has(id)) return null;
   for (const m of matchers) {
     if (collections.some((c) => m.collections.has(c))) return m.pub;
   }
@@ -81,10 +87,15 @@ function ftsTextClause(raw: string): string {
   return parts.length === 1 ? parts[0] : `(${parts.join(" AND ")})`;
 }
 
-function scopedFtsQuery(q: string, cols: string[], year: string): string {
+// Revistas that are not a whole Archive.org collection (Gente is found by title).
+const REVISTAS_EXTRA_SCOPE = ['title:"Gente N"', "identifier:revista-gente-872"];
+const GENTE_EXCLUDED = new Set(["gente-n.-38-18-09-1981", "gente-n.-47-02-12-1983"]);
+
+function scopedFtsQuery(q: string, cols: string[], year: string, kind?: Kind): string {
   const text = ftsTextClause(q);
   if (!text || !cols.length) return "";
-  const colClause = cols.length === 1 ? `collection:${cols[0]}` : `(${cols.map((c) => `collection:${c}`).join(" OR ")})`;
+  let colClause = cols.length === 1 ? `collection:${cols[0]}` : `(${cols.map((c) => `collection:${c}`).join(" OR ")})`;
+  if (kind === "revistas") colClause = `(${colClause} OR ${REVISTAS_EXTRA_SCOPE.join(" OR ")})`;
   let query = `${colClause} AND ${text}`;
   if (year) query += ` AND year:${year}`;
   return query;
@@ -155,7 +166,7 @@ async function fetchWithTimeout(url: string, attempts = 3): Promise<Response | n
 
 async function getScopedFts(kind: Kind, q: string, year: string, page: number): Promise<FtsHits | null> {
   const cols = KIND_COLLECTIONS[kind];
-  const userQuery = scopedFtsQuery(q, cols, year);
+  const userQuery = scopedFtsQuery(q, cols, year, kind);
   if (!userQuery) return { total: 0, hits: [] };
   const key = `scoped3|${kind}|${userQuery}|${page}`;
   const hit = rawCache.get(key);

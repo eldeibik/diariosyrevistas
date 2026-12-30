@@ -12,6 +12,7 @@ const TIMEOUT = 25000;
 const TRIES = 4;
 const TTL = 10 * 60 * 1000;
 const ID_TTL = 30 * 60 * 1000;
+const GENTE_EXCLUDED = new Set(["gente-n.-38-18-09-1981", "gente-n.-47-02-12-1983"]);
 const GRAFICO_IDS = ["20250128_20250128_1354", "1468-1947", "result_202611"];
 
 const MONTHS: Record<string, number> = {
@@ -324,6 +325,17 @@ async function queriesFor(slug: string, clause: string, year = ""): Promise<"dow
     const query = `${wrapped} AND (${scope})${yq ? ` AND ${yq}` : ""}`;
     return { allow: new Set(), queries: [query] };
   }
+  if (slug === "gente") {
+    // Quoted identifier:"..." clauses return 0 hits in Archive.org's full-text
+    // index for many items, so scope Gente by its titles instead and keep only
+    // the identifiers that belong to the publication (drops the Italian "Gente").
+    const listed = await identifiersFor(pub.query);
+    const text = ftsTextClause(clause) || clause;
+    const wrapped = text.includes(" ") ? `(${text})` : text;
+    const yq = yearQuery(year).trim();
+    const query = `${wrapped} AND (title:"Gente N" OR identifier:revista-gente-872)${yq ? ` AND ${yq}` : ""}`;
+    return { allow: new Set(listed ?? []), queries: [query] };
+  }
   const listed = await identifiersFor(pub.query);
   if (!listed || !listed.length) return "down";
   return { allow: new Set(listed), queries: identifierQueries(clause, listed) };
@@ -568,6 +580,9 @@ async function loadRows(slug: string, clause: string, year = ""): Promise<FtsRow
       if (!okBatches.length) throw new Error("down");
       const hits = okBatches.flatMap((batch) => batch.hits);
       rows = rowsFrom(hits, planned.allow, pub?.name || "", slug, pub?.to || 2100);
+      if (slug === "gente" && !planned.allow.size) {
+        rows = rows.filter((row) => !GENTE_EXCLUDED.has(row.issue.id));
+      }
     } catch (error) {
       if (slug !== "el-grafico") throw error;
       failed = true;
