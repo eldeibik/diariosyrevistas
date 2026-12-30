@@ -74,7 +74,7 @@ function matchPub(identifier: string, collections: string[]): Publication | null
   if (GENTE_EXCLUDED.has(id)) return null;
   if (JUANMARIA_EXCLUDED.has(id)) return null;
   // Original scans replaced on the site by copies uploaded for OCR.
-  if (["el-territorio-1962-04-agosto","dreancommodore02","dreancommodore06","dreancommodore08","loaded-99-argentine-video-game-magazine"].includes(id)) return null;
+  if (["el-territorio-1962-04-agosto","dreancommodore02","dreancommodore06","dreancommodore08","dreancommodore11","loaded-99-argentine-video-game-magazine"].includes(id)) return null;
   if (id.startsWith("gazetaministeria")) {
     const gm = matchers.find((m) => m.pub.slug === "gazeta-ministerial");
     if (gm) return gm.pub;

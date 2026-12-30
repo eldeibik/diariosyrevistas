@@ -455,7 +455,7 @@ async function queriesFor(slug: string, clause: string, year = ""): Promise<"dow
     const listed = await identifiersFor(pub.query);
     // New copies are usable as soon as Archive.org indexes their OCR, even if
     // the listing of the publication was cached before indexing finished.
-    const ocrCopies: Record<string, string[]> = {"el-territorio":["el-territorio-1962-04-agosto-ocr"],"drean-commodore":["DreanCommodore02-ocr","DreanCommodore06-ocr","DreanCommodore08-ocr"],"loaded":["loaded-99-argentine-video-game-magazine-ocr"]};
+    const ocrCopies: Record<string, string[]> = {"el-territorio":["el-territorio-1962-04-agosto-ocr"],"drean-commodore":["DreanCommodore02-ocr","DreanCommodore06-ocr","DreanCommodore08-ocr","DreanCommodore11-ocr"],"loaded":["loaded-99-argentine-video-game-magazine-ocr"]};
     if (ocrCopies[slug] && listed) {
       return {
         allow: new Set([...listed, ...ocrCopies[slug]]),
