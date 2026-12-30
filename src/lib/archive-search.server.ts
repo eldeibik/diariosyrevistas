@@ -73,6 +73,10 @@ function matchPub(identifier: string, collections: string[]): Publication | null
   // Italian magazine "Gente", not the Argentine Revista Gente.
   if (GENTE_EXCLUDED.has(id)) return null;
   if (JUANMARIA_EXCLUDED.has(id)) return null;
+  if (id.startsWith("gazetaministeria")) {
+    const gm = matchers.find((m) => m.pub.slug === "gazeta-ministerial");
+    if (gm) return gm.pub;
+  }
   for (const m of matchers) {
     if (collections.some((c) => m.collections.has(c))) return m.pub;
   }
@@ -102,6 +106,19 @@ const REVISTAS_EXTRA_SCOPE = [
   'title:"Humor N"',
   'title:"Humor Registrado"',
   "identifier:dartagnann200novelas",
+  "identifier:dartagnan321enero1974",
+  // Batch A non-collection revistas/cultura/oficial
+  '(title:"Monitor" AND title:"Educacion")',
+  '(title:"Fallos de la Corte Suprema" OR title:"Fallos Corte Suprema")',
+  '(title:"Revista" AND title:"Tecnica")',
+  'title:"Cabildo"',
+  'title:"Revista de Arquitectura"',
+  'title:"Anales de la Sociedad Científica Argentina"',
+  'title:"Bandera Roja"',
+];
+const DIARIOS_EXTRA_SCOPE = [
+  '(title:"El Porteño" AND collection:alanjas-newspaper-collections)',
+  '(collection:anarquis-molatino AND title:"La Protesta")',
 ];
 // Items whose identifier starts like a new publication but belong elsewhere.
 const JUANMARIA_EXCLUDED = new Set(["humornegron2suplementosatiricon", "humornachnoten0000vari", "humornonhumornon0000susa"]);
@@ -112,6 +129,7 @@ function scopedFtsQuery(q: string, cols: string[], year: string, kind?: Kind): s
   if (!text || !cols.length) return "";
   let colClause = cols.length === 1 ? `collection:${cols[0]}` : `(${cols.map((c) => `collection:${c}`).join(" OR ")})`;
   if (kind === "revistas") colClause = `(${colClause} OR ${REVISTAS_EXTRA_SCOPE.join(" OR ")})`;
+  if (kind === "diarios" && DIARIOS_EXTRA_SCOPE.length) colClause = `(${colClause} OR ${DIARIOS_EXTRA_SCOPE.join(" OR ")})`;
   let query = `${colClause} AND ${text}`;
   if (year) query += ` AND year:${year}`;
   return query;

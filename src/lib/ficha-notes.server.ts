@@ -314,7 +314,24 @@ const TITLE_SCOPES: Record<string, string> = {
   selecciones: 'title:"Selecciones"',
   "que-sucedio": 'title:"Que Sucedio"',
   "humor-registrado": '(title:"Humor N" OR title:"Humor Registrado")',
-  dartagnan: "identifier:dartagnann200novelas",
+  dartagnan: "(identifier:dartagnann200novelas OR identifier:dartagnan321enero1974)",
+  // Existing titles with extra identifiers outside their main collection
+  intervalo: '(collection:intervalomagazine OR title:"Intervalo")',
+  fierro: '(collection:fierromagazine OR title:"Fierro")',
+  satiricon: '(collection:satiriconmagazine OR title:"Satiricon")',
+  goles: 'title:"Goles"',
+  billiken: 'title:"Billiken"',
+  // Batch A non-pure-collection titles
+  "el-porteno-diario": '(title:"El Porteño" AND collection:alanjas-newspaper-collections)',
+  "el-monitor-educacion": '(title:"Monitor" AND title:"Educacion")',
+  "revista-de-arquitectura": '(collection:pub_revista-de-arquitectura-1915 OR title:"Revista de Arquitectura")',
+  "anales-sociedad-cientifica": '(collection:pub_anales-de-la-sociedad-cientifica-argentina OR title:"Anales de la Sociedad Científica Argentina")',
+  "fallos-csjn": '(title:"Fallos de la Corte Suprema" OR title:"Fallos Corte Suprema")',
+  "revista-tecnica": '(title:"Revista" AND title:"Tecnica")',
+  "la-protesta": '(collection:anarquis-molatino AND title:"La Protesta")',
+  "gazeta-ministerial": '(collection:jcbargentinagazeta AND title:"Gazeta Ministerial")',
+  cabildo: 'title:"Cabildo"',
+  "bandera-roja": '(collection:newsletter-bandera-roja OR title:"Bandera Roja")',
 };
 
 async function queriesFor(slug: string, clause: string, year = ""): Promise<"down" | { allow: Set<string>; queries: string[] }> {
