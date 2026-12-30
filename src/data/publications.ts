@@ -1290,7 +1290,7 @@ export const publications: Publication[] = [
     editions: 21,
     rhythm: "Revista",
     blurb: "Revista argentina de videojuegos.",
-    query: "(mediatype:texts AND collection:videogamemagazines AND identifier:loaded* AND -identifier:loaded_bristol* OR identifier:loaded-99-argentine-video-game-magazine-ocr) AND -identifier:loaded-99-argentine-video-game-magazine",
+    query: "((mediatype:texts AND collection:videogamemagazines AND identifier:loaded* AND -identifier:loaded_bristol* AND -identifier:loaded-99-argentine-video-game-magazine) OR identifier:\"loaded-99-argentine-video-game-magazine-ocr\")",
     collections: [],
     cover: "loaded-64",
     section: "revistas",
