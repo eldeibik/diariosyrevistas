@@ -74,6 +74,20 @@ function clip(text: string, terms: string[]): string {
   return slice.replace(new RegExp(terms.map(pattern).join("|"), "gi"), "{{{$&}}}");
 }
 
+function panoramaClip(text: string, terms: string[]): string {
+  if (!text.trim()) return "";
+  const patterns = terms.map((term) => term.trim().split(/\s+/).map(pattern).join("\\s+"));
+  const match = new RegExp(patterns.join("|"), "i").exec(text);
+  const at = match?.index ?? 0;
+  const before = text.slice(Math.max(0, at - 1000), at).replace(/\s+/g, " ").trimStart();
+  const after = text.slice(at, at + 4000).replace(/\s+/g, " ");
+  const prefix = before.slice(-70);
+  let slice = (prefix + after).slice(0, 280);
+  if (at > 1000 || before.length > 70) slice = "…" + slice;
+  if (at + 4000 < text.length || prefix.length + after.length > 280) slice += "…";
+  return slice.replace(new RegExp(terms.map(pattern).join("|"), "gi"), (found) => "{{{" + found + "}}}");
+}
+
 function readDisk(): Store | null {
   const path = join(process.cwd(), "src/data/ahira-issues.json");
   try {
@@ -226,7 +240,8 @@ export async function collectAhira(query: { q?: string; year?: string; slug?: st
         const hay = fold(`${title}\n${row.d || ""}\n${sumario}\n${body}`).replace(/\s+/g, " ");
         if (!terms.every((term) => hay.includes(fold(term).replace(/\s+/g, " ")))) return;
       }
-      const excerpt = terms ? clip(body || sumario || `${row.d || ""} ${title}`, terms) : undefined;
+      const excerptText = (body || sumario || `${row.d || ""} ${title}`);
+      const excerpt = terms ? (external ? panoramaClip(excerptText, terms) : clip(excerptText, terms)) : undefined;
       count += 1;
       issues.push({
         id: `ahira:${mag.slug}:${index}`,
