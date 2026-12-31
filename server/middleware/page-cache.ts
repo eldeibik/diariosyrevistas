@@ -36,6 +36,7 @@ type Entry = {
 };
 
 let currentPeloVersion = "";
+let currentPanoramaVersion = "";
 
 const cache = new Map<string, Entry>();
 const inflight = new Map<string, Promise<Entry | null>>();
@@ -71,6 +72,7 @@ function cacheKey(event: CacheEvent): string {
   let key = host + "|" + event.url.pathname + event.url.search;
   const path = normalizePath(event.url.pathname);
   if (path === "/p/pelo" || path === "/buscar") key += "|pelo:" + currentPeloVersion;
+  if (path === "/ahira/panorama" || path === "/buscar" || path === "/") key += "|panorama:" + currentPanoramaVersion;
   return key;
 }
 
@@ -180,6 +182,10 @@ export default async function pageCache(
   if (path === "/p/pelo" || path === "/buscar") {
     const { peloDataVersion } = await import("../../src/lib/pelo.server");
     currentPeloVersion = peloDataVersion();
+  }
+  if (path === "/ahira/panorama" || path === "/buscar" || path === "/") {
+    const { panoramaVersion } = await import("../../src/lib/ahira-panorama.server");
+    currentPanoramaVersion = panoramaVersion();
   }
   const key = cacheKey(event);
   const hit = get(key);

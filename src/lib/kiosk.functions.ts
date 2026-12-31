@@ -46,6 +46,17 @@ type Corpus = {
 const corpusCache = new Map<string, { at: number; value: Corpus }>();
 const corpusInflight = new Map<string, Promise<Corpus>>();
 const CORPUS_TTL = 10 * 60 * 1000;
+let corpusPanoramaVersion = "";
+
+async function refreshCorpusPanorama(): Promise<void> {
+  const { panoramaVersion } = await import("./ahira-panorama.server");
+  const version = panoramaVersion();
+  if (version !== corpusPanoramaVersion) {
+    corpusPanoramaVersion = version;
+    corpusCache.clear();
+    corpusInflight.clear();
+  }
+}
 
 function pageSlice(items: Issue[], page: number, notice?: string, total = items.length): IssueResult {
   const start = (page - 1) * PAGE_SIZE;
@@ -78,6 +89,7 @@ function cacheReady(entry: { at: number; value: Corpus } | undefined): boolean {
 }
 
 async function loadCorpus(q: string, year: string, wave: 1 | 2 | "all" = "all", countsOnly = false): Promise<Corpus> {
+  await refreshCorpusPanorama();
   const clause = noteClause(q);
   const key = `v9|${clause}|y=${year}|${countsOnly ? "dates" : "hits"}`;
   const cached = corpusCache.get(key);
@@ -341,6 +353,7 @@ async function answer(data: KioskInput, full: boolean): Promise<KioskSearch> {
   }
   if (!query.notes) return browse({ year: query.year, page: query.page, sort: query.sort, pub: query.pub });
 
+  await refreshCorpusPanorama();
   const clause = noteClause(query.q);
   const key = `v9|${clause}|y=${query.year}`;
   const cached = corpusCache.get(key);

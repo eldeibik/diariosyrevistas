@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { ahiraMags, getAhiraMag } from "@/data/ahira";
 import { PAGE_SIZE, cleanSpan, compareByOrder, searchParts, yearHit, yearSpan, type Issue, type IssueResult, type PubFacet, type ResultOrder } from "@/lib/archive";
 import { SORTED_PAGE, slicePage } from "@/lib/sorted-fts";
+import { panoramaMatches, panoramaVersion, readPanorama } from "@/lib/ahira-panorama.server";
 
 type Row = {
   t?: string;
@@ -208,13 +209,20 @@ export async function collectAhira(query: { q?: string; year?: string; slug?: st
     await new Promise((resolve) => setTimeout(resolve, 0));
     const rows = store[mag.slug] ?? [];
     let count = 0;
-    const texts = terms ? await magazineText(mag.slug) : new Map<number, string>();
+    const external = mag.slug === "panorama" && Boolean(panoramaVersion());
+    const externalMatches = external && terms ? await panoramaMatches(terms) : null;
+    const texts = terms && !external ? await magazineText(mag.slug) : new Map<number, string>();
     rows.forEach((row, index) => {
       if (!yearHit(yearText(row), year)) return;
       const title = (row.t || mag.name).trim();
       const sumario = row.s || "";
-      const body = texts.get(index) || "";
-      if (terms) {
+      let body = texts.get(index) || "";
+      if (terms && externalMatches) {
+        const meta = fold(title + "\n" + (row.d || "") + "\n" + sumario).replace(/\s+/g, " ");
+        const matched = terms.every((term, k) => meta.includes(fold(term).replace(/\s+/g, " ")) || externalMatches[k].has(index));
+        if (!matched) return;
+        body = readPanorama(index);
+      } else if (terms) {
         const hay = fold(`${title}\n${row.d || ""}\n${sumario}\n${body}`).replace(/\s+/g, " ");
         if (!terms.every((term) => hay.includes(fold(term).replace(/\s+/g, " ")))) return;
       }
@@ -296,7 +304,9 @@ export async function searchAhiraSource(input: {
   const slug = input.slug?.trim() || "";
   const page = Math.min(42, Math.max(1, Math.floor(input.page || 1)));
   const key = `${(input.q || "").trim().toLowerCase()}|${year}|${slug}`;
-  const saved = ahiraCache.get(key);
+  const panorama = panoramaVersion();
+  const cacheKey = key + "|" + panorama;
+  const saved = ahiraCache.get(cacheKey);
   if (!input.fresh && saved && Date.now() - saved.at < DAY) return presentAhira(saved, input.sort, page, false);
   try {
     const collected = await collectAhira({ q: input.q, year, slug });
@@ -306,7 +316,7 @@ export async function searchAhiraSource(input: {
       facets: collected.facets,
       aside: collected.notice,
     };
-    ahiraCache.set(key, value);
+    ahiraCache.set(cacheKey, value);
     if (ahiraCache.size > 40) {
       const oldest = ahiraCache.keys().next().value;
       if (oldest) ahiraCache.delete(oldest);
