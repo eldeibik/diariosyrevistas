@@ -1,5 +1,5 @@
 import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { AhiraCard } from "@/components/ahira-card";
 import { AmericaLeeCard } from "@/components/americalee-card";
 import { IaiCard } from "@/components/iai-card";
@@ -19,10 +19,10 @@ import {
   formatCount,
   norm,
   publications,
-  sections,
   tagFilters,
   type Tag,
 } from "@/data/publications";
+import { claveMapa, temaDe, temas, type TemaId } from "@/data/temas";
 import { pageMeta } from "@/lib/seo";
 import { readYear, type ResultOrder } from "@/lib/archive";
 
@@ -56,6 +56,7 @@ function Home() {
   const [pub, setPub] = useState("");
   const [sort, setSort] = useState<ResultOrder>("");
   const [shelf, setShelf] = useState<Shelf>("todos");
+  const [tema, setTema] = useState<TemaId | "todas">("todas");
   const query = q.trim();
 
   const filtered = useMemo(() => {
@@ -107,7 +108,74 @@ function Home() {
     );
   }, [query, shelf]);
 
-  const grouped = shelf === "todos" && query.length < 2;
+
+  const entries = useMemo(() => {
+    const list: { key: string; name: string; tema: TemaId; node: (priority: boolean) => ReactNode }[] = [];
+    for (const item of filtered) {
+      const key = `p:${item.slug}`;
+      list.push({
+        key,
+        name: item.name,
+        tema: temaDe(key),
+        node: (priority) => <PubCard pub={item} compact priority={priority} />,
+      });
+    }
+    for (const mag of ahiraFiltered) {
+      const key = `ahira:${mag.slug}`;
+      list.push({
+        key,
+        name: mag.name,
+        tema: temaDe(key),
+        node: () => <AhiraCard mag={mag} compact />,
+      });
+    }
+    for (const title of iaiFiltered) {
+      const key = `iai:${title.slug}`;
+      list.push({
+        key,
+        name: title.titulo,
+        tema: temaDe(key),
+        node: () => <IaiCard title={title} compact />,
+      });
+    }
+    for (const title of aleFiltered) {
+      const key = `americalee:${title.slug}`;
+      list.push({
+        key,
+        name: title.titulo,
+        tema: temaDe(key),
+        node: () => <AmericaLeeCard title={title} compact />,
+      });
+    }
+    for (const item of mapFiltered) {
+      const key = claveMapa(item);
+      list.push({
+        key,
+        name: item.title,
+        tema: temaDe(key),
+        node: () => <MapCard item={item} />,
+      });
+    }
+    return list;
+  }, [filtered, ahiraFiltered, iaiFiltered, aleFiltered, mapFiltered]);
+
+  const temaCounts = useMemo(() => {
+    const counts = new Map<TemaId, number>();
+    for (const entry of entries) counts.set(entry.tema, (counts.get(entry.tema) ?? 0) + 1);
+    return counts;
+  }, [entries]);
+
+  const groups = useMemo(() => {
+    return temas
+      .filter((item) => tema === "todas" || item.id === tema)
+      .map((item) => ({
+        ...item,
+        items: entries
+          .filter((entry) => entry.tema === item.id)
+          .sort((a, b) => a.name.localeCompare(b.name, "es")),
+      }))
+      .filter((item) => item.items.length > 0);
+  }, [entries, tema]);
 
   return (
     <div className="min-h-screen">
@@ -287,13 +355,31 @@ function Home() {
             <FilterChip active={shelf === "americalee"} label="AméricaLee" onClick={() => setShelf("americalee")} />
             <FilterChip active={shelf === "mapa"} label="Mapa" onClick={() => setShelf("mapa")} />
           </div>
+          <div className="mt-3 border-t border-rule pt-3">
+            <p className="text-xs tracking-widest text-muted uppercase">Temas</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <FilterChip
+                active={tema === "todas"}
+                label={`Todas (${entries.length})`}
+                onClick={() => setTema("todas")}
+              />
+              {temas.map((item) => {
+                const count = temaCounts.get(item.id) ?? 0;
+                if (!count && tema !== item.id) return null;
+                return (
+                  <FilterChip
+                    key={item.id}
+                    active={tema === item.id}
+                    label={`${item.label} (${count})`}
+                    onClick={() => setTema(item.id)}
+                  />
+                );
+              })}
+            </div>
+          </div>
         </form>
 
-        {filtered.length === 0 &&
-        ahiraFiltered.length === 0 &&
-        iaiFiltered.length === 0 &&
-        aleFiltered.length === 0 &&
-        mapFiltered.length === 0 ? (
+        {groups.length === 0 ? (
           <div className="mt-6 border border-rule bg-sheet px-4 py-6">
             <p className="nameplate text-2xl">No está en el mostrador.</p>
             <p className="mt-2 max-w-lg text-sm text-muted">
@@ -302,106 +388,25 @@ function Home() {
               subidas a Archive.org.
             </p>
           </div>
-        ) : null}
-
-        {filtered.length > 0 && grouped
-          ? sections.map((section, sectionIndex) => {
-              const items = filtered.filter((item) => item.section === section.id);
-              if (!items.length) return null;
-              return (
-                <section key={section.id} className="mt-6">
-                  <h2 className="nameplate text-xl">{section.title}</h2>
-                  <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-4 lg:grid-cols-6">
-                    {items.map((item, itemIndex) => (
-                      <PubCard
-                        key={item.slug}
-                        pub={item}
-                        compact
-                        priority={sectionIndex === 0 && itemIndex < ABOVE_FOLD}
-                      />
-                    ))}
+        ) : (
+          groups.map((group, groupIndex) => (
+            <section key={group.id} id={`tema-${group.id}`} className="mt-6 scroll-mt-4">
+              <div className="mb-2 flex items-baseline justify-between gap-3">
+                <h2 className="nameplate text-xl">{group.label}</h2>
+                <p className="text-sm text-muted">
+                  {group.items.length} {group.items.length === 1 ? "publicación" : "publicaciones"}
+                </p>
+              </div>
+              <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 lg:grid-cols-6">
+                {group.items.map((item, itemIndex) => (
+                  <div key={item.key} className="min-w-0">
+                    {item.node(groupIndex === 0 && itemIndex < ABOVE_FOLD)}
                   </div>
-                </section>
-              );
-            })
-          : null}
-
-        {filtered.length > 0 && !grouped ? (
-          <section className="mt-6">
-            <p className="mb-2 text-sm text-muted">
-              {filtered.length} {filtered.length === 1 ? "publicación" : "publicaciones"}
-            </p>
-            <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 lg:grid-cols-6">
-              {filtered.map((item, itemIndex) => (
-                <PubCard key={item.slug} pub={item} compact priority={itemIndex < ABOVE_FOLD} />
-              ))}
-            </div>
-          </section>
-        ) : null}
-
-        {ahiraFiltered.length ? (
-          <section className="mt-6">
-            <div className="mb-2 flex items-baseline justify-between gap-3">
-              <h2 className="nameplate text-xl">Ahira</h2>
-              <Link to="/ahira" search={{ q: query.length >= 2 ? query : "", year: "" }} className="text-sm text-stamp">
-                {ahiraFiltered.length} revistas
-              </Link>
-            </div>
-            <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 lg:grid-cols-6">
-              {ahiraFiltered.map((mag) => (
-                <AhiraCard key={mag.slug} mag={mag} compact />
-              ))}
-            </div>
-          </section>
-        ) : null}
-
-        {iaiFiltered.length ? (
-          <section className="mt-6">
-            <div className="mb-2 flex items-baseline justify-between gap-3">
-              <h2 className="nameplate text-xl">Ibero-Amerikanisches Institut</h2>
-              <Link to="/iai" className="text-sm text-stamp">
-                {iaiFiltered.length} revistas
-              </Link>
-            </div>
-            <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 lg:grid-cols-6">
-              {iaiFiltered.map((title) => (
-                <IaiCard key={title.slug} title={title} compact />
-              ))}
-            </div>
-          </section>
-        ) : null}
-
-        {aleFiltered.length ? (
-          <section className="mt-6">
-            <div className="mb-2 flex items-baseline justify-between gap-3">
-              <h2 className="nameplate text-xl">AméricaLee (CeDInCI)</h2>
-              <Link to="/americalee" className="text-sm text-stamp">
-                {aleFiltered.length} revistas
-              </Link>
-            </div>
-            <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 lg:grid-cols-6">
-              {aleFiltered.map((title) => (
-                <AmericaLeeCard key={title.slug} title={title} compact />
-              ))}
-            </div>
-          </section>
-        ) : null}
-
-        {mapFiltered.length ? (
-          <section className="mt-6">
-            <div className="mb-2 flex items-baseline justify-between gap-3">
-              <h2 className="nameplate text-xl">Mapa de la prensa argentina digitalizada</h2>
-              <Link to="/mapa" className="text-sm text-stamp">
-                {mapFiltered.length}
-              </Link>
-            </div>
-            <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 lg:grid-cols-6">
-              {mapFiltered.map((item) => (
-                <MapCard key={`${item.title}|${item.url}`} item={item} />
-              ))}
-            </div>
-          </section>
-        ) : null}
+                ))}
+              </div>
+            </section>
+          ))
+        )}
       </main>
     </div>
   );
