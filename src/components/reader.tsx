@@ -3,6 +3,7 @@ import { Bookmark, ChevronLeft, ChevronRight, ExternalLink, X } from "lucide-rea
 import { detailsUrl, embedUrl, formatIssueDate, pageLabel, searchFragment, type Issue } from "@/lib/archive";
 import { locateWord, type WordSpot } from "@/lib/highlight.functions";
 import { isSaved, toggleSaved, type SavedIssue } from "@/lib/saved";
+import { buildShareUrl, readSharedPage, ShareButton } from "@/components/share-button";
 
 export function NoteExcerpt({ text, className }: { text: string; className?: string }) {
   const nodes: ReactNode[] = [];
@@ -36,11 +37,31 @@ export function Reader({
   onClose: () => void;
 }) {
   const [saved, setSaved] = useState(false);
+  const [current, setCurrent] = useState<{ key: string; shown: number; hit: number } | null>(null);
   const outside = issue.href || issue.pdf;
   const outsideHref = issue.href || issue.pdf || detailsUrl(issue.id);
   const outsideLabel = issue.href ? "Ahira" : issue.pdf ? "PDF" : "Archive.org";
   const label = formatIssueDate(issue.date, issue.title, issue.id);
   const leaf = pageLabel(issue.page);
+  const readerKey = JSON.stringify([issue.id, term, issue.excerpt || "", issue.pdf || ""]);
+  const visible = term.trim().length >= 2 && current?.key === readerKey ? current : null;
+
+  const getShareData = () => {
+    const parts: string[] = [];
+    const add = (part?: string | null) => {
+      const value = part?.trim();
+      if (value && !parts.some((existing) => existing.toLocaleLowerCase("es") === value.toLocaleLowerCase("es"))) {
+        parts.push(value);
+      }
+    };
+    add(savedMeta.pubName);
+    add(label);
+    add(visible ? `página ${visible.shown + 1}` : leaf);
+    return {
+      title: `${parts.join(" · ")} · Diarios y revistas`,
+      url: buildShareUrl(issue.id, visible),
+    };
+  };
 
   useEffect(() => {
     setSaved(isSaved(issue.id));
@@ -71,7 +92,7 @@ export function Reader({
         className="mt-auto flex h-[100dvh] w-full min-w-0 flex-col overflow-hidden bg-sheet sm:mt-6 sm:h-[calc(100dvh-1.5rem)] sm:rounded-t-sm"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="flex items-center gap-2 border-b border-rule px-3 py-2">
+        <div className="relative flex items-center gap-0.5 border-b border-rule px-2 py-2 sm:gap-2 sm:px-3">
           <div className="min-w-0 flex-1">
             <p className="nameplate truncate text-xl">{label}</p>
             <p className="truncate text-xs text-muted">
@@ -84,7 +105,7 @@ export function Reader({
           </div>
           <button
             type="button"
-            className="inline-flex min-h-11 items-center gap-1 px-2 text-sm transition-transform duration-150 ease-out active:scale-[0.96]"
+            className="inline-flex min-h-11 shrink-0 items-center gap-1 px-1 text-sm transition-transform duration-150 ease-out active:scale-[0.96] sm:px-2"
             onClick={() => {
               const next = toggleSaved({
                 id: issue.id,
@@ -100,11 +121,14 @@ export function Reader({
             <Bookmark className="size-4" fill={saved ? "currentColor" : "none"} />
             {saved ? "Guardado" : "Guardar"}
           </button>
+          <ShareButton key={readerKey} getData={getShareData} />
           <a
             href={outsideHref}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex min-h-11 items-center gap-1 px-2 text-sm"
+            aria-label={`Abrir en ${outsideLabel}`}
+            title={`Abrir en ${outsideLabel}`}
+            className="inline-flex h-11 w-9 shrink-0 items-center justify-center gap-1 px-0 text-sm sm:w-auto sm:px-2"
           >
             <ExternalLink className="size-4" />
             <span className="hidden sm:inline">{outsideLabel}</span>
@@ -112,7 +136,7 @@ export function Reader({
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex size-11 items-center justify-center transition-transform duration-150 ease-out active:scale-[0.96]"
+            className="inline-flex h-11 w-9 shrink-0 items-center justify-center transition-transform duration-150 ease-out active:scale-[0.96] sm:w-11"
             aria-label="Cerrar"
           >
             <X className="size-5" />
@@ -124,7 +148,7 @@ export function Reader({
           </p>
         ) : null}
         {term.trim().length >= 2 ? (
-          <MarkedPage id={issue.id} term={term} excerpt={issue.excerpt || ""} page={issue.page} pdf={issue.pdf} />
+          <MarkedPage onPage={(shown, hit) => setCurrent(shown == null || hit == null ? null : { key: readerKey, shown, hit })} id={issue.id} term={term} excerpt={issue.excerpt || ""} page={issue.page} pdf={issue.pdf} />
         ) : issue.pdf ? (
           <iframe title={issue.title} src={pdfUrl(issue.pdf, term)} className="min-h-0 w-full flex-1 bg-paper" />
         ) : outside ? (
@@ -143,7 +167,7 @@ export function Reader({
             )}
           </div>
         ) : term.trim().length >= 2 ? (
-          <MarkedPage id={issue.id} term={term} excerpt={issue.excerpt || ""} page={issue.page} />
+          <MarkedPage onPage={(shown, hit) => setCurrent(shown == null || hit == null ? null : { key: readerKey, shown, hit })} id={issue.id} term={term} excerpt={issue.excerpt || ""} page={issue.page} />
         ) : (
           <iframe
             title={issue.title}
@@ -162,7 +186,21 @@ function pdfUrl(url: string, term: string): string {
   return `${url}#search=${fragment}&phrase=true`;
 }
 
-function MarkedPage({ id, term, excerpt, page, pdf }: { id: string; term: string; excerpt: string; page?: number; pdf?: string }) {
+function MarkedPage({
+  id,
+  term,
+  excerpt,
+  page,
+  pdf,
+  onPage,
+}: {
+  id: string;
+  term: string;
+  excerpt: string;
+  page?: number;
+  pdf?: string;
+  onPage: (shown: number | null, hit: number | null) => void;
+}) {
   const [spot, setSpot] = useState<WordSpot | null>(null);
   const [leaf, setLeaf] = useState<number | null>(null);
   const [failed, setFailed] = useState(false);
@@ -190,7 +228,10 @@ function MarkedPage({ id, term, excerpt, page, pdf }: { id: string; term: string
         if (cancel) return;
         window.clearTimeout(timer);
         setSpot(value && typeof value === "object" ? value : { ok: false });
-        if (value?.ok) setLeaf(value.page);
+        if (value?.ok) {
+          const shared = readSharedPage();
+          setLeaf(shared != null && shared < value.pages ? shared : value.page);
+        }
       })
       .catch(() => {
         if (!cancel) {
@@ -207,6 +248,13 @@ function MarkedPage({ id, term, excerpt, page, pdf }: { id: string; term: string
   const ready = Boolean(spot?.ok) && leaf != null;
   const shown = spot?.ok && leaf != null ? leaf : 0;
   const onHit = Boolean(spot?.ok && leaf === spot.page);
+  const onPageRef = useRef(onPage);
+  onPageRef.current = onPage;
+  const hitPage = spot?.ok ? spot.page : null;
+  useEffect(() => {
+    if (hitPage != null && leaf != null && !(failed && leaf === hitPage)) onPageRef.current(leaf, hitPage);
+    else onPageRef.current(null, null);
+  }, [id, term, excerpt, pdf, hitPage, leaf, failed]);
 
   useEffect(() => {
     if (!spot?.ok || leaf == null) return;

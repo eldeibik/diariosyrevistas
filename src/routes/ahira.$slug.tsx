@@ -11,6 +11,7 @@ type MagSearch = {
   year: string;
   page: number;
   item: string;
+  hoja?: number;
 };
 
 export const Route = createFileRoute("/ahira/$slug")({
@@ -19,9 +20,13 @@ export const Route = createFileRoute("/ahira/$slug")({
     year: readYear(search.year),
     page: readPage(search.page),
     item: typeof search.item === "string" ? search.item.slice(0, 240) : "",
+    hoja:
+      (typeof search.hoja === "string" || typeof search.hoja === "number") && /^\d{1,4}$/.test(String(search.hoja))
+        ? Number(search.hoja)
+        : 0,
   }),
   search: {
-    middlewares: [stripSearchParams({ q: "", year: "", page: 1, item: "" })],
+    middlewares: [stripSearchParams({ q: "", year: "", page: 1, item: "", hoja: 0 })],
   },
   loaderDeps: ({ search }) => ({
     q: search.q,
@@ -119,8 +124,8 @@ function MagazinePage() {
           page={search.page}
           onPage={(page) => void navigate({ search: (prev) => ({ ...prev, page }) })}
           activeId={search.item}
-          onOpen={(item) => void navigate({ search: (prev) => ({ ...prev, item }) })}
-          onClose={() => void navigate({ search: (prev) => ({ ...prev, item: "" }) })}
+          onOpen={(item) => void navigate({ search: (prev) => ({ ...prev, item, hoja: 0 }) })}
+          onClose={() => void navigate({ search: (prev) => ({ ...prev, item: "", hoja: 0 }) })}
           fallbackSlug={`ahira:${mag.slug}`}
           fallbackName={mag.name}
           kind={notes ? "notes" : "issues"}

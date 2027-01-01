@@ -33,6 +33,7 @@ type FindSearch = {
   sort: ResultOrder;
   pub: string;
   item: string;
+  hoja?: number;
 };
 
 function wordHref(issue: Issue, q: string, year: string): string | null {
@@ -121,9 +122,13 @@ export const Route = createFileRoute("/buscar")({
     sort: readOrder(search.sort),
     pub: readPub(search.pub),
     item: typeof search.item === "string" ? search.item.slice(0, 240) : "",
+    hoja:
+      (typeof search.hoja === "string" || typeof search.hoja === "number") && /^\d{1,4}$/.test(String(search.hoja))
+        ? Number(search.hoja)
+        : 0,
   }),
   search: {
-    middlewares: [stripSearchParams({ q: "", year: "", until: "", page: 1, sort: "", pub: "", item: "" })],
+    middlewares: [stripSearchParams({ q: "", year: "", until: "", page: 1, sort: "", pub: "", item: "", hoja: 0 })],
   },
   head: () =>
     pageMeta({
@@ -752,8 +757,8 @@ function SearchPage() {
                 page={search.page}
                 onPage={(page) => void navigate({ search: (prev) => ({ ...prev, page }) })}
                 activeId={search.item}
-                onOpen={(id) => void navigate({ search: (prev) => ({ ...prev, item: id }) })}
-                onClose={() => void navigate({ search: (prev) => ({ ...prev, item: "" }) })}
+                onOpen={(id) => void navigate({ search: (prev) => ({ ...prev, item: id, hoja: 0 }) })}
+                onClose={() => void navigate({ search: (prev) => ({ ...prev, item: "", hoja: 0 }) })}
                 fallbackSlug={search.pub}
                 fallbackName={chosen || "Diarios y revistas"}
                 showPub={!search.pub}

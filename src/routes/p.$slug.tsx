@@ -13,6 +13,7 @@ type PubSearch = {
   page: number;
   sort: IssueSort | "" | "relevance";
   item: string;
+  hoja?: number;
 };
 
 export const Route = createFileRoute("/p/$slug")({
@@ -26,9 +27,13 @@ export const Route = createFileRoute("/p/$slug")({
         ? search.sort
         : "",
     item: typeof search.item === "string" ? search.item.slice(0, 240) : "",
+    hoja:
+      (typeof search.hoja === "string" || typeof search.hoja === "number") && /^\d{1,4}$/.test(String(search.hoja))
+        ? Number(search.hoja)
+        : 0,
   }),
   search: {
-    middlewares: [stripSearchParams({ q: "", nota: "", year: "", page: 1, sort: "", item: "" })],
+    middlewares: [stripSearchParams({ q: "", nota: "", year: "", page: 1, sort: "", item: "", hoja: 0 })],
   },
   loaderDeps: ({ search }) => ({
     q: search.q,
@@ -229,8 +234,8 @@ function PublicationPage() {
             page={search.page}
             onPage={(page) => void navigate({ search: (prev) => ({ ...prev, page }) })}
             activeId={search.item}
-            onOpen={(item) => void navigate({ search: (prev) => ({ ...prev, item }) })}
-            onClose={() => void navigate({ search: (prev) => ({ ...prev, item: "" }) })}
+            onOpen={(item) => void navigate({ search: (prev) => ({ ...prev, item, hoja: 0 }) })}
+            onClose={() => void navigate({ search: (prev) => ({ ...prev, item: "", hoja: 0 }) })}
             fallbackSlug={pub.slug}
             fallbackName={pub.name}
             kind={notes ? "notes" : "issues"}

@@ -181,6 +181,7 @@ function useItemHref() {
   return (id: string) => {
     const params = new URLSearchParams(searchStr.startsWith("?") ? searchStr.slice(1) : searchStr);
     params.set("item", id);
+    params.delete("hoja");
     const query = params.toString();
     return query ? `${pathname}?${query}` : pathname;
   };
