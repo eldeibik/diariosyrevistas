@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Plugin } from "vite";
@@ -202,12 +203,23 @@ export default defineConfig(({ command, isPreview }) => ({
             // manifest + head-tag middleware). Nitro v3 defaults serverDir to
             // false, so removing this silently unwires /?install=1 on deploys.
             serverDir: "./server",
-            serverAssets: [
+            serverAssets: process.env.NITRO_PRESET === "node-server" ? [] : [
               {
                 baseName: "ahira-text",
                 dir: "./src/data/ahira-text",
               },
             ],
+            hooks: {
+              compiled(nitro) {
+                if (process.env.NITRO_PRESET === "node-server") {
+                  execFileSync(process.execPath, [
+                    join(process.cwd(), "scripts/build-ahira-index.mjs"),
+                    process.cwd(),
+                    join(nitro.options.output.serverDir, "ahira-index"),
+                  ], { stdio: "inherit" });
+                }
+              },
+            },
           }),
         ]
       : []),

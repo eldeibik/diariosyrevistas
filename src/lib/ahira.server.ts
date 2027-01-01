@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { ahiraMags, getAhiraMag } from "@/data/ahira";
 import { PAGE_SIZE, cleanSpan, compareByOrder, searchParts, yearHit, yearSpan, type Issue, type IssueResult, type PubFacet, type ResultOrder } from "@/lib/archive";
 import { SORTED_PAGE, slicePage } from "@/lib/sorted-fts";
+import { hasAhiraIndex, indexedAhiraMatches, readIndexedAhira } from "@/lib/ahira-index.server";
 import { panoramaMatches, panoramaVersion, readPanorama } from "@/lib/ahira-panorama.server";
 
 type Row = {
@@ -218,6 +219,16 @@ export async function collectAhira(query: { q?: string; year?: string; slug?: st
 
   const issues: Issue[] = [];
   const facets: PubFacet[] = [];
+  const needsIndex = terms && mags.some((mag) => hasAhiraIndex(mag.slug));
+  const indexed = needsIndex && terms ? await indexedAhiraMatches(terms, only) : null;
+  const indexedFallback = async (slug: string): Promise<Map<number, string>> => {
+    const found = new Map<number, string>();
+    for (let i = 0; i < (store[slug]?.length ?? 0); i++) {
+      const text = readIndexedAhira(slug, i);
+      if (text) found.set(i, text);
+    }
+    return found;
+  };
   for (const mag of mags) {
     if (query.deadline && Date.now() > query.deadline) break;
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -225,7 +236,11 @@ export async function collectAhira(query: { q?: string; year?: string; slug?: st
     let count = 0;
     const external = mag.slug === "panorama" && Boolean(panoramaVersion());
     const externalMatches = external && terms ? await panoramaMatches(terms) : null;
-    const texts = terms && !external ? await magazineText(mag.slug) : new Map<number, string>();
+    const diskIndexed = Boolean(terms && hasAhiraIndex(mag.slug));
+    const indexedMatches = diskIndexed && indexed ? indexed.get(mag.slug) : undefined;
+    const texts = terms && !external && !indexedMatches
+      ? (diskIndexed ? await indexedFallback(mag.slug) : await magazineText(mag.slug))
+      : new Map<number, string>();
     rows.forEach((row, index) => {
       if (!yearHit(yearText(row), year)) return;
       const title = (row.t || mag.name).trim();
@@ -236,12 +251,16 @@ export async function collectAhira(query: { q?: string; year?: string; slug?: st
         const matched = terms.every((term, k) => meta.includes(fold(term).replace(/\s+/g, " ")) || externalMatches[k].has(index));
         if (!matched) return;
         body = readPanorama(index);
+      } else if (terms && indexedMatches) {
+        if (!yearHit(yearText(row), year)) return;
+        if (!indexedMatches.has(index)) return;
+        body = readIndexedAhira(mag.slug, index);
       } else if (terms) {
         const hay = fold(`${title}\n${row.d || ""}\n${sumario}\n${body}`).replace(/\s+/g, " ");
         if (!terms.every((term) => hay.includes(fold(term).replace(/\s+/g, " ")))) return;
       }
       const excerptText = (body || sumario || `${row.d || ""} ${title}`);
-      const excerpt = terms ? (external ? panoramaClip(excerptText, terms) : clip(excerptText, terms)) : undefined;
+      const excerpt = terms ? (external || diskIndexed ? panoramaClip(excerptText, terms) : clip(excerptText, terms)) : undefined;
       count += 1;
       issues.push({
         id: `ahira:${mag.slug}:${index}`,
